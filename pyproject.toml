@@ -1,0 +1,18 @@
+[project]
+name = "btc-mm-backtest"
+version = "0.0.1"
+requires-python = ">=3.11"
+dependencies = [
+    "polars>=1.0",
+    "numpy",
+    "pyarrow",
+    "matplotlib",
+    "typer",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "ruff", "ipykernel"]
+sim = ["numba"]
+
+[tool.setuptools.packages.find]
+where = ["src"]

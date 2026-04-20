@@ -1,0 +1,17 @@
+data/raw/
+data/processed/
+results/
+logs/
+*.parquet
+*.pkl
+__pycache__/
+*.pyc
+.venv/
+.ipynb_checkpoints/
+.DS_Store
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+*.so
+*.c
