@@ -1,8 +1,6 @@
 data/raw/
 data/processed/
-results/
 logs/
-*.parquet
 *.pkl
 __pycache__/
 *.pyc
@@ -15,3 +13,6 @@ build/
 dist/
 *.so
 *.c
+
+# Note: results/ IS tracked (~14 MB of parquet). Other machines can pull
+# them to skip re-running already-completed sweeps.
