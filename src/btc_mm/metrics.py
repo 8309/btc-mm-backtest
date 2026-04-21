@@ -8,6 +8,7 @@ All functions are pure — no side effects on the simulator / strategy.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -16,6 +17,11 @@ import polars as pl
 from btc_mm.simulator import Fill
 
 MS_PER_YEAR = 365.0 * 24 * 60 * 60 * 1000.0
+
+
+@lru_cache(maxsize=16)
+def _load_bbo_mid(path: str) -> pl.DataFrame:
+    return pl.read_parquet(path).select(["ts", "mid"]).sort("ts")
 
 
 # ========= PnL curve =========
@@ -148,7 +154,7 @@ def adverse_fill_analysis(
     if not fills:
         return pl.DataFrame()
 
-    bbo = pl.read_parquet(str(bbo_path)).select(["ts", "mid"]).sort("ts")
+    bbo = _load_bbo_mid(str(Path(bbo_path).resolve()))
     fills_df = pl.DataFrame([
         {"fill_ts": f.ts, "side": f.side, "price": f.price, "size": f.size}
         for f in fills

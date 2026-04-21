@@ -5,13 +5,17 @@ import math
 from abc import ABC, abstractmethod
 from collections import deque
 
-from btc_mm.simulator import MakerSimulator
+from btc_mm.simulator import MakerSimulator, TradeEvent
 
 
 class Strategy(ABC):
     @abstractmethod
     def on_event(self, ts: int, sim: MakerSimulator) -> None:
         """Called after each market event. May place / cancel orders via sim."""
+
+    def on_trade(self, trade: TradeEvent) -> None:
+        """Called after each taker trade, before on_event. Default no-op."""
+        return
 
 
 class MidPriceStrategy(Strategy):
@@ -324,6 +328,28 @@ class MultiLevelSkewStrategy(Strategy):
         ofi_window_ms: int = 1000,
         ofi_bias_coef_ticks: float = 0.3,
         ofi_taper_relief: float = 0.5,
+        # σ-adaptive skew (Phase 5.3 / full AS). When on, skew is
+        # multiplied by fast/slow mid-vol ratio so it grows on trending
+        # regimes and shrinks when calm. See _update_sigma.
+        enable_sigma_adaptive: bool = False,
+        sigma_fast_halflife_ms: int = 60_000,
+        sigma_slow_halflife_ms: int = 900_000,
+        sigma_regime_min: float = 0.25,
+        sigma_regime_max: float = 8.0,
+        # Toxicity filter (Phase 5.4). EWMA of signed taker volume; when
+        # |tox| exceeds threshold, widen the adverse side by N ticks so we
+        # step back from informed flow without pulling the quote.
+        enable_toxicity: bool = False,
+        toxicity_halflife_ms: int = 30_000,
+        toxicity_threshold: float = 0.5,
+        toxicity_widen_ticks: float = 5.0,
+        # Daily loss stop (Phase 5.5). Halt quoting and flatten inventory
+        # at market when mark-to-market PnL breaches -daily_stop_usdt.
+        # Flatten crosses the spread (taker fee), so realized loss is
+        # slightly worse than -daily_stop_usdt.
+        enable_daily_stop: bool = False,
+        daily_stop_usdt: float = 15_000.0,
+        daily_stop_taker_fee_bps: float = 2.0,
         # Tick
         tick_size: float = 0.1,
     ) -> None:
@@ -378,6 +404,44 @@ class MultiLevelSkewStrategy(Strategy):
             raise ValueError(
                 f"ofi_taper_relief must be in [0, 1], got {ofi_taper_relief}"
             )
+        if sigma_fast_halflife_ms <= 0:
+            raise ValueError(
+                f"sigma_fast_halflife_ms must be > 0, got {sigma_fast_halflife_ms}"
+            )
+        if sigma_slow_halflife_ms <= sigma_fast_halflife_ms:
+            raise ValueError(
+                f"sigma_slow_halflife_ms ({sigma_slow_halflife_ms}) must be > "
+                f"sigma_fast_halflife_ms ({sigma_fast_halflife_ms})"
+            )
+        if sigma_regime_min <= 0:
+            raise ValueError(
+                f"sigma_regime_min must be > 0, got {sigma_regime_min}"
+            )
+        if sigma_regime_max < sigma_regime_min:
+            raise ValueError(
+                f"sigma_regime_max ({sigma_regime_max}) must be >= "
+                f"sigma_regime_min ({sigma_regime_min})"
+            )
+        if toxicity_halflife_ms <= 0:
+            raise ValueError(
+                f"toxicity_halflife_ms must be > 0, got {toxicity_halflife_ms}"
+            )
+        if not (0.0 <= toxicity_threshold <= 1.0):
+            raise ValueError(
+                f"toxicity_threshold must be in [0, 1], got {toxicity_threshold}"
+            )
+        if toxicity_widen_ticks < 0:
+            raise ValueError(
+                f"toxicity_widen_ticks must be >= 0, got {toxicity_widen_ticks}"
+            )
+        if daily_stop_usdt <= 0:
+            raise ValueError(
+                f"daily_stop_usdt must be > 0, got {daily_stop_usdt}"
+            )
+        if daily_stop_taker_fee_bps < 0:
+            raise ValueError(
+                f"daily_stop_taker_fee_bps must be >= 0, got {daily_stop_taker_fee_bps}"
+            )
         if tick_size <= 0:
             raise ValueError(f"tick_size must be > 0, got {tick_size}")
 
@@ -398,6 +462,18 @@ class MultiLevelSkewStrategy(Strategy):
         self.ofi_window_ms = int(ofi_window_ms)
         self.ofi_bias_coef_ticks = float(ofi_bias_coef_ticks)
         self.ofi_taper_relief = float(ofi_taper_relief)
+        self.enable_sigma_adaptive = bool(enable_sigma_adaptive)
+        self.sigma_fast_halflife_ms = float(sigma_fast_halflife_ms)
+        self.sigma_slow_halflife_ms = float(sigma_slow_halflife_ms)
+        self.sigma_regime_min = float(sigma_regime_min)
+        self.sigma_regime_max = float(sigma_regime_max)
+        self.enable_toxicity = bool(enable_toxicity)
+        self.toxicity_halflife_ms = float(toxicity_halflife_ms)
+        self.toxicity_threshold = float(toxicity_threshold)
+        self.toxicity_widen_ticks = float(toxicity_widen_ticks)
+        self.enable_daily_stop = bool(enable_daily_stop)
+        self.daily_stop_usdt = float(daily_stop_usdt)
+        self.daily_stop_taker_fee = float(daily_stop_taker_fee_bps) / 10_000.0
         self.tick = float(tick_size)
 
         # State
@@ -415,6 +491,21 @@ class MultiLevelSkewStrategy(Strategy):
         self._ofi_sum: float = 0.0
         self._ofi_abs_sum: float = 0.0
 
+        # σ-adaptive state
+        self._sigma_last_mid: float | None = None
+        self._sigma_last_ts: int = -1
+        self._sigma_fast_sq: float = 0.0
+        self._sigma_slow_sq: float = 0.0
+
+        # Toxicity state: exponentially-decayed running volume totals.
+        self._tox_signed: float = 0.0
+        self._tox_abs: float = 0.0
+        self._tox_last_ts: int = -1
+
+        # Daily-stop state: once halted, no more quoting for the rest of
+        # the strategy instance's lifetime (sweeps instantiate per-day).
+        self._halted: bool = False
+
     def _cancel_all(self, sim: MakerSimulator) -> None:
         for oid in self._bid_order_ids:
             sim.cancel(oid)
@@ -425,7 +516,96 @@ class MultiLevelSkewStrategy(Strategy):
 
     def _clamp_skew_ticks(self, inv: float) -> float:
         raw = self.skew_coef_ticks * inv
+        if self.enable_sigma_adaptive:
+            raw *= self._sigma_regime_mult()
         return max(-self.max_skew_ticks, min(self.max_skew_ticks, raw))
+
+    def _update_sigma(self, ts: int, mid: float) -> None:
+        """Update fast/slow EWMAs of squared per-event mid-returns (in ticks).
+
+        Samples only fire when mid actually moves; a streak of same-mid
+        events contributes nothing, and the next move's dt spans back to
+        the prior move. Keeps σ insensitive to trivially-repeated BBO."""
+        if self._sigma_last_mid is None:
+            self._sigma_last_mid = mid
+            self._sigma_last_ts = ts
+            return
+        if mid == self._sigma_last_mid:
+            return
+        dt_ms = ts - self._sigma_last_ts
+        if dt_ms <= 0:
+            self._sigma_last_mid = mid
+            self._sigma_last_ts = ts
+            return
+        dmid_ticks = (mid - self._sigma_last_mid) / self.tick
+        sample = dmid_ticks * dmid_ticks
+        alpha_fast = 1.0 - math.exp(
+            -dt_ms * math.log(2.0) / self.sigma_fast_halflife_ms
+        )
+        alpha_slow = 1.0 - math.exp(
+            -dt_ms * math.log(2.0) / self.sigma_slow_halflife_ms
+        )
+        self._sigma_fast_sq = (
+            alpha_fast * sample + (1.0 - alpha_fast) * self._sigma_fast_sq
+        )
+        self._sigma_slow_sq = (
+            alpha_slow * sample + (1.0 - alpha_slow) * self._sigma_slow_sq
+        )
+        self._sigma_last_mid = mid
+        self._sigma_last_ts = ts
+
+    def _sigma_regime_mult(self) -> float:
+        """Clamped fast/slow σ² ratio. 1.0 means neutral, >1 trending, <1 calm.
+
+        Returns 1.0 while either EWMA is still effectively zero (warm-up)."""
+        if self._sigma_slow_sq < 1e-9 or self._sigma_fast_sq < 1e-9:
+            return 1.0
+        m = self._sigma_fast_sq / self._sigma_slow_sq
+        return max(self.sigma_regime_min, min(self.sigma_regime_max, m))
+
+    def _update_toxicity(self, ts: int, side: str, size: float) -> None:
+        """Decay running signed/abs volume totals, then add this trade.
+
+        Signed sign convention: +size for taker buys (lifting asks),
+        -size for taker sells (hitting bids)."""
+        if self._tox_last_ts >= 0:
+            dt_ms = ts - self._tox_last_ts
+            if dt_ms > 0:
+                decay = math.exp(-dt_ms * math.log(2.0) / self.toxicity_halflife_ms)
+                self._tox_signed *= decay
+                self._tox_abs *= decay
+        signed = size if side == "buy" else -size
+        self._tox_signed += signed
+        self._tox_abs += size
+        self._tox_last_ts = ts
+
+    def _toxicity_score(self) -> float:
+        """Signed flow imbalance in [-1, +1]. 0 if no flow yet."""
+        if self._tox_abs < 1e-9:
+            return 0.0
+        return max(-1.0, min(1.0, self._tox_signed / self._tox_abs))
+
+    def on_trade(self, trade: TradeEvent) -> None:
+        if self.enable_toxicity:
+            self._update_toxicity(trade.ts, trade.side, trade.size)
+
+    def _emergency_flatten(self, sim: MakerSimulator) -> None:
+        """Close inventory at opposite BBO (taker), pay taker fee.
+
+        Long → hit best_bid. Short → lift best_ask. Book cash-delta so
+        subsequent mark_to_market reflects the realized exit price rather
+        than the inventory-weighted mid."""
+        if sim.inventory == 0:
+            return
+        bb = sim.book.best_bid
+        ba = sim.book.best_ask
+        if bb is None or ba is None:
+            return
+        exit_px = bb if sim.inventory > 0 else ba
+        notional = abs(sim.inventory) * exit_px * sim.contract_size
+        sim.cash += sim.inventory * exit_px * sim.contract_size
+        sim.cash -= notional * self.daily_stop_taker_fee
+        sim.inventory = 0.0
 
     def _size_scale(self, inv: float, side: str) -> float:
         """Size multiplier in [0, 1] based on inventory.
@@ -521,6 +701,9 @@ class MultiLevelSkewStrategy(Strategy):
         return bid, ask
 
     def on_event(self, ts: int, sim: MakerSimulator) -> None:
+        if self._halted:
+            return
+
         bb, ba = sim.book.best_bid, sim.book.best_ask
         if bb is None or ba is None:
             return
@@ -528,6 +711,20 @@ class MultiLevelSkewStrategy(Strategy):
         # Always update OFI state (for accurate rolling window even during pause)
         if self.enable_ofi:
             self._update_ofi(ts, sim)
+
+        # Always update σ state (warm-up + freeze carry through pause)
+        if self.enable_sigma_adaptive:
+            self._update_sigma(ts, 0.5 * (bb + ba))
+
+        # Daily-loss stop: check BEFORE placing any new quotes this tick.
+        if self.enable_daily_stop:
+            mid = 0.5 * (bb + ba)
+            pnl = sim.cash + sim.inventory * mid * sim.contract_size
+            if pnl <= -self.daily_stop_usdt:
+                self._cancel_all(sim)
+                self._emergency_flatten(sim)
+                self._halted = True
+                return
 
         spread = ba - bb
 
@@ -580,6 +777,17 @@ class MultiLevelSkewStrategy(Strategy):
             elif ofi_norm < 0 and inv < 0:
                 ask_scale = min(1.0, ask_scale * (1.0 + self.ofi_taper_relief * abs(ofi_norm)))
 
+        # Toxicity widen: if signed flow imbalance exceeds threshold, push
+        # the adverse side's quote further off BBO by toxicity_widen_ticks.
+        tox_bid_shift = 0.0
+        tox_ask_shift = 0.0
+        if self.enable_toxicity:
+            tox = self._toxicity_score()
+            if tox > self.toxicity_threshold:
+                tox_ask_shift = self.toxicity_widen_ticks * self.tick
+            elif tox < -self.toxicity_threshold:
+                tox_bid_shift = self.toxicity_widen_ticks * self.tick
+
         # Place multi-level quotes (sizes scale by size_multiplier^i, spaced outward)
         placed_any = False
         for i in range(self.n_levels):
@@ -587,7 +795,7 @@ class MultiLevelSkewStrategy(Strategy):
             base_lvl_size = self.base_size * (self.size_multiplier**i)
 
             # Bid: floor to tick, never cross (>= ba would be taker)
-            bid_raw = center - offset
+            bid_raw = center - offset - tox_bid_shift
             bid_px = math.floor(bid_raw / self.tick + 1e-9) * self.tick
             bid_size = base_lvl_size * bid_scale
             if bid_px < ba and bid_size > 0:
@@ -596,7 +804,7 @@ class MultiLevelSkewStrategy(Strategy):
                 placed_any = True
 
             # Ask: ceil to tick, never cross (<= bb would be taker)
-            ask_raw = center + offset
+            ask_raw = center + offset + tox_ask_shift
             ask_px = math.ceil(ask_raw / self.tick - 1e-9) * self.tick
             ask_size = base_lvl_size * ask_scale
             if ask_px > bb and ask_size > 0:

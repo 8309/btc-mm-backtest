@@ -1,3 +1,7 @@
+[build-system]
+requires = ["setuptools>=69", "wheel", "Cython>=3.0"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "btc-mm-backtest"
 version = "0.0.1"
@@ -8,6 +12,7 @@ dependencies = [
     "pyarrow",
     "matplotlib",
     "typer",
+    "sortedcontainers",
 ]
 
 [project.optional-dependencies]
@@ -16,3 +21,6 @@ sim = ["numba"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

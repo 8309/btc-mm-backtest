@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from dataclasses import dataclass
+from functools import lru_cache
 from heapq import merge
 from pathlib import Path
 
@@ -12,17 +12,28 @@ from btc_mm.orderbook import iter_events as iter_book_events
 from btc_mm.simulator import MakerSimulator, TradeEvent
 from btc_mm.strategy import Strategy
 
-
-@dataclass(frozen=True)
-class _Event:
-    ts: int
-    sort_key: int     # 0 = trade, 1 = book  (trade wins on tie)
-    kind: str
-    payload: object
+_Event = tuple[int, int, object]
 
 
 def _event_key(ev: _Event) -> tuple[int, int]:
-    return (ev.ts, ev.sort_key)
+    return (ev[0], ev[1])
+
+
+@lru_cache(maxsize=64)
+def _load_trade_window(
+    trades_paths: tuple[str, ...],
+    start_ts: int | None,
+    end_ts: int | None,
+) -> pl.DataFrame:
+    scans: list[pl.LazyFrame] = []
+    for path in trades_paths:
+        lf = pl.scan_parquet(path).select(["ts", "side", "price", "size"])
+        if start_ts is not None:
+            lf = lf.filter(pl.col("ts") >= start_ts)
+        if end_ts is not None:
+            lf = lf.filter(pl.col("ts") < end_ts)
+        scans.append(lf)
+    return pl.concat(scans).sort("ts").collect()
 
 
 def merged_events(
@@ -38,25 +49,20 @@ def merged_events(
     """
     if not isinstance(trades_paths, (list, tuple)):
         trades_paths = [trades_paths]
-
-    lf = pl.concat([pl.scan_parquet(str(p)) for p in trades_paths]).sort("ts")
-    if start_ts is not None:
-        lf = lf.filter(pl.col("ts") >= start_ts)
-    if end_ts is not None:
-        lf = lf.filter(pl.col("ts") < end_ts)
-    trade_df = lf.collect()
+    trade_df = _load_trade_window(
+        tuple(str(Path(p).resolve()) for p in trades_paths),
+        start_ts,
+        end_ts,
+    )
 
     def trade_iter() -> Iterator[_Event]:
-        for row in trade_df.iter_rows(named=True):
-            yield _Event(
-                row["ts"], 0, "trade",
-                TradeEvent(row["ts"], row["side"], row["price"], row["size"]),
-            )
+        for ts, side, price, size in trade_df.iter_rows():
+            yield (ts, 0, TradeEvent(ts, side, price, size))
 
     def book_iter() -> Iterator[_Event]:
         # Push ts predicate down into parquet read (row group skip).
         for be in iter_book_events(ob_path, start_ts=start_ts, end_ts=end_ts):
-            yield _Event(be.ts, 1, "book", be)
+            yield (be.ts, 1, be)
 
     yield from merge(trade_iter(), book_iter(), key=_event_key)
 
@@ -93,22 +99,23 @@ def run_backtest(
             "pnl": sim.mark_to_market(mid),
         })
 
-    for ev in merged_events(ob_path, trades_paths, start_ts, end_ts):
-        sim.current_ts = ev.ts
-        sim.step_to(ev.ts)
-        if ev.kind == "book":
-            sim.on_book_event(ev.payload)
+    for ts, event_kind, payload in merged_events(ob_path, trades_paths, start_ts, end_ts):
+        sim.current_ts = ts
+        sim.step_to(ts)
+        if event_kind == 1:
+            sim.on_book_event(payload)
             n_book += 1
         else:
-            sim.on_trade(ev.payload)
+            sim.on_trade(payload)
+            strategy.on_trade(payload)
             n_trades += 1
-        strategy.on_event(ev.ts, sim)
+        strategy.on_event(ts, sim)
         n_events += 1
 
         if pnl_snapshot_ms:
             if next_snapshot_ts is None:
-                next_snapshot_ts = (ev.ts // pnl_snapshot_ms + 1) * pnl_snapshot_ms
-            while ev.ts >= next_snapshot_ts:
+                next_snapshot_ts = (ts // pnl_snapshot_ms + 1) * pnl_snapshot_ms
+            while ts >= next_snapshot_ts:
                 _snapshot(next_snapshot_ts)
                 next_snapshot_ts += pnl_snapshot_ms
 

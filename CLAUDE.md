@@ -1,5 +1,11 @@
 # BTC-MM-Backtest — Project Context
 
+> **Pause Notice (`2026-04-21`)**
+>
+> 本项目当前处于暂停状态。继续之前，请先读 [`docs/pause-summary-2026-04-21.md`](docs/pause-summary-2026-04-21.md)。
+>
+> 下面大量内容记录的是研究过程中的阶段性工作上下文，其中“`MidPrice s=20 @ $500k` 是 SR 王 / final”的说法已经**不是当前最终结论**。后续连续日 / full-month 证据表明：无 cap 的对称双边做市会出现 inventory blow-up，恢复工作时应从 `capped baseline + daily stop` 以及对应 sweep 结果继续，而不是从旧的 1h winner 直接出发。
+
 OKX `BTC-USDT-SWAP` 永续合约做市策略回测（2026-01 全月数据）。
 
 ## 标的与经济参数
@@ -171,7 +177,8 @@ docs/setup-log.md   # 完整过程记录（22 节）
 - **SR 饱和点 = s=20**（§20.12）：market depth 决定。不建议做 s > 50 的实验
 - **Capital 是暗维度**：不影响 sim 行为，只改 lvg/ROI 分母。post-hoc 分析一次 sim 看多 capital 视角最省
 - 若任务方要求"更激进 alpha"：**不是再调 sizing**（已到 SR 0.93 天花板），而是**换 alpha source**（queue-reactive、price impact model、trade burst signal）
-- **预算 budget**：重窗口 ~50s，48 configs sweep ~5-8 min，72 configs ~11 min
+- **预算 budget**：2026-04-20 perf pass 后（§21.3）单 config 1h 窗口 ~2s（原 ~5–8s），重窗口 / 多 config sweep 应等比例缩短 ~3×。具体数字要重测。
+- **Profile 优先于重写**：§21.3 教训——用户问"要不要用 C 全量重写"，profile 发现 sim+strategy 自身 < 5%，真正热点 76% 在 `iter_events` + `max/min`，Cython 三步即拿到 3×。不 profile 就改写是 §20.11.5 覆辙
 - 实盘前 7 个 kill switch 必须上（§19）；size 必须 round 到整数合约（§21 欠债）
 - **118 tests 全过**（含 9 个 vectorized sim tests），code clean
 - 完整决策过程与数据见 [docs/setup-log.md](docs/setup-log.md)（22 节，关键节 §17 / §18 / §19 / §20 / §20.10 / **§20.12 最终结论**）

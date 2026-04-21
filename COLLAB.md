@@ -1,5 +1,8 @@
 # Multi-Machine Collaboration Setup
 
+> Status (`2026-04-21`): 本项目当前已暂停。请先读 [`docs/pause-summary-2026-04-21.md`](docs/pause-summary-2026-04-21.md)。
+> 本文档里关于多机 full-month backtest 的说明保留作历史记录，但恢复工作时应优先按 pause summary 的路线重新判断。
+
 本项目目前 **full-month backtest 单机太慢**（~100 min for 31 days），用多台机器并行分摊工作。
 
 ## 🚀 Quick Setup（每台新机器）

@@ -787,3 +787,382 @@ def test_p51_ofi_rejects_bad_params():
         MultiLevelSkewStrategy(ofi_taper_relief=-0.1)
     with pytest.raises(ValueError):
         MultiLevelSkewStrategy(ofi_taper_relief=1.1)
+
+
+# ---------- σ-adaptive skew (Phase 5.3) ----------
+
+def test_p53_sigma_mult_is_one_at_warmup():
+    strat = MultiLevelSkewStrategy(enable_sigma_adaptive=True)
+    assert strat._sigma_regime_mult() == 1.0
+
+
+def test_p53_sigma_mult_is_one_in_steady_state():
+    """Constant-amplitude moves → fast EWMA == slow EWMA → multiplier = 1."""
+    strat = MultiLevelSkewStrategy(
+        enable_sigma_adaptive=True,
+        sigma_fast_halflife_ms=1_000,
+        sigma_slow_halflife_ms=10_000,
+    )
+    # Alternating 1-tick moves every 100 ms for plenty of cycles
+    mid = 100.0
+    for i in range(1, 10_001):
+        mid += 0.1 if i % 2 else -0.1
+        strat._update_sigma(ts=i * 100, mid=mid)
+    m = strat._sigma_regime_mult()
+    assert 0.9 <= m <= 1.1
+
+
+def test_p53_sigma_mult_spikes_on_vol_burst():
+    """After a calm period, a burst of large moves lifts fast above slow."""
+    strat = MultiLevelSkewStrategy(
+        enable_sigma_adaptive=True,
+        sigma_fast_halflife_ms=1_000,
+        sigma_slow_halflife_ms=30_000,
+    )
+    mid = 100.0
+    # Warm up slow on small moves
+    for i in range(1, 1001):
+        mid += 0.1 if i % 2 else -0.1
+        strat._update_sigma(ts=i * 100, mid=mid)
+    m_calm = strat._sigma_regime_mult()
+    # Now pound fast EWMA with 5-tick moves
+    base_ts = 1001 * 100
+    for i in range(1, 41):
+        mid += 0.5 if i % 2 else -0.5
+        strat._update_sigma(ts=base_ts + i * 100, mid=mid)
+    m_burst = strat._sigma_regime_mult()
+    assert m_burst > 5 * m_calm
+    assert m_burst <= strat.sigma_regime_max
+
+
+def test_p53_sigma_mult_is_clamped():
+    strat = MultiLevelSkewStrategy(
+        enable_sigma_adaptive=True,
+        sigma_regime_min=0.5,
+        sigma_regime_max=2.0,
+    )
+    strat._sigma_fast_sq = 100.0
+    strat._sigma_slow_sq = 1.0
+    assert strat._sigma_regime_mult() == 2.0
+    strat._sigma_fast_sq = 1.0
+    strat._sigma_slow_sq = 100.0
+    assert strat._sigma_regime_mult() == 0.5
+
+
+def test_p53_sigma_skips_sample_when_mid_unchanged():
+    strat = MultiLevelSkewStrategy(enable_sigma_adaptive=True)
+    strat._update_sigma(ts=1_000, mid=100.0)
+    strat._update_sigma(ts=2_000, mid=100.0)
+    assert strat._sigma_fast_sq == 0.0
+    assert strat._sigma_slow_sq == 0.0
+
+
+def test_p53_skew_scales_with_sigma_regime_when_long():
+    """Same inv, same coef — higher σ regime → larger skew (down-shift when long).
+
+    Use a wide book so the down-shifted ask still stays above bid; otherwise
+    the strategy (correctly) refuses to place a crossing ask.
+    """
+    sim = MakerSimulator(latency_ms=0.0, fee_rate_bps=-0.5, contract_size=0.01)
+    sim.current_ts = 0
+    sim.on_book_event(BookEvent(
+        ts=0, seq=0, action=SNAPSHOT,
+        bids=[(100.0, 50.0, 5)],
+        asks=[(100.6, 50.0, 5)],  # 6-tick spread
+    ))
+    sim.inventory = 10.0
+    strat = MultiLevelSkewStrategy(
+        base_size=1.0, n_levels=1,
+        skew_coef_ticks=0.1, max_skew_ticks=50.0,
+        inside_threshold_ticks=99,  # disable inside-spread
+        requote_ms=0, fair_move_threshold_ticks=0.0,
+        enable_sigma_adaptive=True,
+        sigma_regime_min=0.25, sigma_regime_max=8.0,
+    )
+    # Force regime = 4×
+    strat._sigma_fast_sq = 4.0
+    strat._sigma_slow_sq = 1.0
+    strat.on_event(0, sim)
+    sim.step_to(0)
+    bids, asks = _alive_orders_sorted(sim)
+    # inv=10, coef=0.1 → linear skew=1 tick; ×4 regime → 4 ticks shift.
+    # base_half = (100.6-100.0)/2 = 0.3; center = 100.3 - 0.4 = 99.9
+    # bid = 99.9 - 0.3 = 99.6; ask = 99.9 + 0.3 = 100.2
+    assert bids[0].price == pytest.approx(99.6)
+    assert asks[0].price == pytest.approx(100.2)
+
+
+def test_p53_rejects_bad_params():
+    with pytest.raises(ValueError):
+        MultiLevelSkewStrategy(sigma_fast_halflife_ms=0)
+    with pytest.raises(ValueError):
+        MultiLevelSkewStrategy(
+            sigma_fast_halflife_ms=10_000, sigma_slow_halflife_ms=5_000,
+        )
+    with pytest.raises(ValueError):
+        MultiLevelSkewStrategy(sigma_regime_min=0)
+    with pytest.raises(ValueError):
+        MultiLevelSkewStrategy(sigma_regime_min=2.0, sigma_regime_max=1.0)
+
+
+# ---- Phase 5.4: toxicity filter ----
+
+def test_p54_toxicity_disabled_by_default():
+    strat = MultiLevelSkewStrategy()
+    assert strat.enable_toxicity is False
+    # No-op on_trade should not move state
+    strat.on_trade(TradeEvent(ts=0, side="buy", price=100.0, size=10.0))
+    assert strat._tox_signed == 0.0
+    assert strat._tox_abs == 0.0
+
+
+def test_p54_toxicity_score_is_zero_at_init():
+    strat = MultiLevelSkewStrategy(enable_toxicity=True)
+    assert strat._toxicity_score() == 0.0
+
+
+def test_p54_toxicity_score_positive_on_buy_flow():
+    strat = MultiLevelSkewStrategy(enable_toxicity=True, toxicity_halflife_ms=30_000)
+    for i in range(5):
+        strat.on_trade(TradeEvent(ts=i * 100, side="buy", price=100.0, size=5.0))
+    # All same-sign → score → +1
+    assert strat._toxicity_score() == pytest.approx(1.0)
+
+
+def test_p54_toxicity_score_negative_on_sell_flow():
+    strat = MultiLevelSkewStrategy(enable_toxicity=True, toxicity_halflife_ms=30_000)
+    for i in range(5):
+        strat.on_trade(TradeEvent(ts=i * 100, side="sell", price=100.0, size=5.0))
+    assert strat._toxicity_score() == pytest.approx(-1.0)
+
+
+def test_p54_toxicity_score_mixed_flow_scales_with_imbalance():
+    strat = MultiLevelSkewStrategy(enable_toxicity=True, toxicity_halflife_ms=30_000)
+    # 3 buys of size 10, 1 sell of size 10 at same ts → signed=+20, abs=40 → +0.5
+    for _ in range(3):
+        strat.on_trade(TradeEvent(ts=0, side="buy", price=100.0, size=10.0))
+    strat.on_trade(TradeEvent(ts=0, side="sell", price=100.0, size=10.0))
+    assert strat._toxicity_score() == pytest.approx(0.5)
+
+
+def test_p54_toxicity_score_decays_over_time():
+    strat = MultiLevelSkewStrategy(enable_toxicity=True, toxicity_halflife_ms=1_000)
+    strat.on_trade(TradeEvent(ts=0, side="buy", price=100.0, size=10.0))
+    # After one halflife of silence, signed and abs both halve → ratio preserved.
+    # So to see decay towards 0 we need new opposing flow. Send opposing trade
+    # at ts=1000 (one halflife later): signed goes 10→5 via decay, then 5-10=-5;
+    # abs goes 10→5 via decay, then 5+10=15; score = -5/15 ≈ -0.333.
+    strat.on_trade(TradeEvent(ts=1000, side="sell", price=100.0, size=10.0))
+    assert strat._toxicity_score() == pytest.approx(-1.0 / 3.0, abs=1e-6)
+
+
+def test_p54_toxicity_widens_ask_on_heavy_buy_flow():
+    """Sustained taker-buy pressure → asks should sit 5 ticks higher."""
+    sim = MakerSimulator(latency_ms=0.0, fee_rate_bps=-0.5, contract_size=0.01)
+    sim.current_ts = 0
+    sim.on_book_event(BookEvent(
+        ts=0, seq=0, action=SNAPSHOT,
+        bids=[(100.0, 50.0, 5)],
+        asks=[(100.1, 50.0, 5)],
+    ))
+    strat = MultiLevelSkewStrategy(
+        base_size=1.0, n_levels=1,
+        skew_coef_ticks=0.0,
+        inside_threshold_ticks=99,
+        requote_ms=0, fair_move_threshold_ticks=0.0,
+        enable_toxicity=True,
+        toxicity_threshold=0.5,
+        toxicity_widen_ticks=5.0,
+        toxicity_halflife_ms=30_000,
+    )
+    # Feed heavy buy flow
+    for i in range(10):
+        strat.on_trade(TradeEvent(ts=i * 10, side="buy", price=100.1, size=5.0))
+    strat.on_event(100, sim)
+    sim.step_to(100)
+    bids, asks = _alive_orders_sorted(sim)
+    # Bid unshifted at 100.0; ask widened 5 ticks from 100.1 → 100.6
+    assert bids[0].price == pytest.approx(100.0)
+    assert asks[0].price == pytest.approx(100.6)
+
+
+def test_p54_toxicity_widens_bid_on_heavy_sell_flow():
+    sim = MakerSimulator(latency_ms=0.0, fee_rate_bps=-0.5, contract_size=0.01)
+    sim.current_ts = 0
+    sim.on_book_event(BookEvent(
+        ts=0, seq=0, action=SNAPSHOT,
+        bids=[(100.0, 50.0, 5)],
+        asks=[(100.1, 50.0, 5)],
+    ))
+    strat = MultiLevelSkewStrategy(
+        base_size=1.0, n_levels=1,
+        skew_coef_ticks=0.0,
+        inside_threshold_ticks=99,
+        requote_ms=0, fair_move_threshold_ticks=0.0,
+        enable_toxicity=True,
+        toxicity_threshold=0.5,
+        toxicity_widen_ticks=5.0,
+        toxicity_halflife_ms=30_000,
+    )
+    for i in range(10):
+        strat.on_trade(TradeEvent(ts=i * 10, side="sell", price=100.0, size=5.0))
+    strat.on_event(100, sim)
+    sim.step_to(100)
+    bids, asks = _alive_orders_sorted(sim)
+    # Bid widened 5 ticks from 100.0 → 99.5; ask unshifted at 100.1
+    assert bids[0].price == pytest.approx(99.5)
+    assert asks[0].price == pytest.approx(100.1)
+
+
+def test_p54_toxicity_no_widen_below_threshold():
+    """Mixed flow below threshold should not widen either side."""
+    sim = MakerSimulator(latency_ms=0.0, fee_rate_bps=-0.5, contract_size=0.01)
+    sim.current_ts = 0
+    sim.on_book_event(BookEvent(
+        ts=0, seq=0, action=SNAPSHOT,
+        bids=[(100.0, 50.0, 5)],
+        asks=[(100.1, 50.0, 5)],
+    ))
+    strat = MultiLevelSkewStrategy(
+        base_size=1.0, n_levels=1,
+        skew_coef_ticks=0.0,
+        inside_threshold_ticks=99,
+        requote_ms=0, fair_move_threshold_ticks=0.0,
+        enable_toxicity=True,
+        toxicity_threshold=0.5,
+        toxicity_widen_ticks=5.0,
+    )
+    # 3 buys vs 2 sells at same ts → score = 1/5 = 0.2 < threshold 0.5
+    for _ in range(3):
+        strat.on_trade(TradeEvent(ts=0, side="buy", price=100.05, size=5.0))
+    for _ in range(2):
+        strat.on_trade(TradeEvent(ts=0, side="sell", price=100.05, size=5.0))
+    strat.on_event(100, sim)
+    sim.step_to(100)
+    bids, asks = _alive_orders_sorted(sim)
+    assert bids[0].price == pytest.approx(100.0)
+    assert asks[0].price == pytest.approx(100.1)
+
+
+def test_p54_toxicity_rejects_bad_params():
+    with pytest.raises(ValueError):
+        MultiLevelSkewStrategy(toxicity_halflife_ms=0)
+    with pytest.raises(ValueError):
+        MultiLevelSkewStrategy(toxicity_threshold=-0.1)
+    with pytest.raises(ValueError):
+        MultiLevelSkewStrategy(toxicity_threshold=1.5)
+    with pytest.raises(ValueError):
+        MultiLevelSkewStrategy(toxicity_widen_ticks=-1.0)
+
+
+# ---- Phase 5.5: daily loss stop ----
+
+def test_p55_daily_stop_disabled_by_default():
+    strat = MultiLevelSkewStrategy()
+    assert strat.enable_daily_stop is False
+    assert strat._halted is False
+
+
+def test_p55_daily_stop_does_not_trigger_when_profitable():
+    sim = _make_sim()
+    sim.cash = 5_000.0  # already up $5k
+    strat = MultiLevelSkewStrategy(
+        base_size=1.0, n_levels=1, skew_coef_ticks=0.0,
+        inside_threshold_ticks=99, requote_ms=0, fair_move_threshold_ticks=0.0,
+        enable_daily_stop=True, daily_stop_usdt=15_000.0,
+    )
+    strat.on_event(0, sim)
+    assert strat._halted is False
+    sim.step_to(0)
+    bids, asks = _alive_orders_sorted(sim)
+    assert len(bids) == 1 and len(asks) == 1
+
+
+def test_p55_daily_stop_halts_and_flattens_when_pnl_breaches():
+    """Cash of -20k + no inventory → pnl = -20k < -15k stop → halt, no quotes."""
+    sim = _make_sim()
+    sim.cash = -20_000.0
+    strat = MultiLevelSkewStrategy(
+        base_size=1.0, n_levels=1, skew_coef_ticks=0.0,
+        inside_threshold_ticks=99, requote_ms=0, fair_move_threshold_ticks=0.0,
+        enable_daily_stop=True, daily_stop_usdt=15_000.0,
+    )
+    strat.on_event(0, sim)
+    assert strat._halted is True
+    sim.step_to(0)
+    bids, asks = _alive_orders_sorted(sim)
+    assert len(bids) == 0 and len(asks) == 0
+
+
+def test_p55_daily_stop_flattens_long_inventory_at_best_bid():
+    """Long inventory + PnL below stop → flatten at best_bid with taker fee."""
+    sim = _make_sim()
+    # Setup: inventory=+100, cash so that mtm @ mid 100.05 is -16k
+    # cash + 100 * 100.05 * 0.01 = -16_000 → cash = -16_000 - 100.05 = -16_100.05
+    sim.inventory = 100.0
+    sim.cash = -16_100.05
+    strat = MultiLevelSkewStrategy(
+        base_size=1.0, n_levels=1, skew_coef_ticks=0.0,
+        inside_threshold_ticks=99, requote_ms=0, fair_move_threshold_ticks=0.0,
+        enable_daily_stop=True, daily_stop_usdt=15_000.0,
+        daily_stop_taker_fee_bps=2.0,
+    )
+    strat.on_event(0, sim)
+    # Post-flatten: inventory should be 0
+    assert sim.inventory == 0.0
+    assert strat._halted is True
+    # Realized cash after flattening 100 @ best_bid 100.0 with contract 0.01:
+    #   close proceeds = 100 * 100.0 * 0.01 = 100
+    #   fee = |100| * 100.0 * 0.01 * 0.0002 = 0.02
+    #   new cash = -16_100.05 + 100 - 0.02 = -16_000.07
+    assert sim.cash == pytest.approx(-16_000.07)
+
+
+def test_p55_daily_stop_flattens_short_inventory_at_best_ask():
+    sim = _make_sim()
+    sim.inventory = -100.0
+    # mtm @ mid 100.05 = cash + (-100) * 100.05 * 0.01 = cash - 100.05
+    # Want mtm = -16k → cash = -16_000 + 100.05 = -15_899.95
+    sim.cash = -15_899.95
+    strat = MultiLevelSkewStrategy(
+        base_size=1.0, n_levels=1, skew_coef_ticks=0.0,
+        inside_threshold_ticks=99, requote_ms=0, fair_move_threshold_ticks=0.0,
+        enable_daily_stop=True, daily_stop_usdt=15_000.0,
+        daily_stop_taker_fee_bps=2.0,
+    )
+    strat.on_event(0, sim)
+    assert sim.inventory == 0.0
+    assert strat._halted is True
+    # Flatten short 100 @ best_ask 100.1:
+    #   close proceeds = -100 * 100.1 * 0.01 = -100.1 (we paid)
+    #   fee = 100 * 100.1 * 0.01 * 0.0002 = 0.02002
+    #   new cash = -15_899.95 + (-100.1) - 0.02002 = -16_000.07
+    assert sim.cash == pytest.approx(-16_000.07002, abs=1e-4)
+
+
+def test_p55_daily_stop_stays_halted_after_trigger():
+    """Once halted, subsequent on_event calls are no-ops even if PnL recovers."""
+    sim = _make_sim()
+    sim.cash = -20_000.0
+    strat = MultiLevelSkewStrategy(
+        base_size=1.0, n_levels=1, skew_coef_ticks=0.0,
+        inside_threshold_ticks=99, requote_ms=0, fair_move_threshold_ticks=0.0,
+        enable_daily_stop=True, daily_stop_usdt=15_000.0,
+    )
+    strat.on_event(0, sim)
+    assert strat._halted is True
+    # Artificially recover cash above stop — strategy must stay halted
+    sim.cash = 50_000.0
+    strat.on_event(1000, sim)
+    sim.step_to(1000)
+    bids, asks = _alive_orders_sorted(sim)
+    assert len(bids) == 0 and len(asks) == 0
+
+
+def test_p55_daily_stop_rejects_bad_params():
+    with pytest.raises(ValueError):
+        MultiLevelSkewStrategy(daily_stop_usdt=0)
+    with pytest.raises(ValueError):
+        MultiLevelSkewStrategy(daily_stop_usdt=-100)
+    with pytest.raises(ValueError):
+        MultiLevelSkewStrategy(daily_stop_taker_fee_bps=-1.0)

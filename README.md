@@ -1,5 +1,8 @@
 # BTC Maker Strategy Backtest
 
+> Status (`2026-04-21`): 本项目已暂停。请先读 [`docs/pause-summary-2026-04-21.md`](docs/pause-summary-2026-04-21.md)。
+> 旧的 “`MidPriceStrategy(size=20) @ $500k` 是 SR 王” 结论只代表早期 1h sweep，不应再视为当前最终答案。
+
 OKX BTC-USDT-SWAP 做市策略回测（2026-01 数据）。
 
 ## 任务约束

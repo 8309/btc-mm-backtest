@@ -1780,37 +1780,224 @@ tests/test_vectorized_sim.py   : PnL 差距 < 容差（$0.86 diff on 15min windo
 - [ ] 多策略共享 iter_events 输出（同一 window 内可共用一次扫描），可再省 60%。优先级：pushdown 做完已够用。
 - [ ] 实盘前：size 必须 round 到整数合约（OKX 最小 1 张）——目前仿真里允许小数，上线前必须 guard。
 
+### 21.1 2026-04-20 轻量 perf pass（已做）
+
+目标：先拿低风险优化，缩短研究迭代时间；不改撮合语义，不引入 Cython/Numba。
+
+已落地：
+- `backtest.py`：`trades` 改成先 `select/filter` 再 `sort/collect`，避免 window backtest 先处理整段无关数据
+- `backtest.py`：内部 `_Event` wrapper 改成 tuple，少一层热路径对象分配
+- `backtest.py` / `simulator.py` / `orderbook.py`：热 dataclass 加 `slots=True`
+- `backtest.py`：同一进程内对相同 `trades_paths + [start_ts, end_ts)` 做 `lru_cache`
+- `metrics.py`：BBO `mid` parquet 读取做 `lru_cache`
+
+验证：
+- `micromamba run -n btc-mm-py311 pytest -q` → `118 passed`
+- `notebooks/compare_phase2_vs_phase3.py` 数值结果不变
+
+实测（2026-04-20，本机）：
+- 同一 1h window + same config 重复运行：`~4.63s -> ~4.45s`，后续稳定在 `~4.40s`
+- `compare_phase2_vs_phase3.py`：单 config 用时约从 `5/8/8s` 压到 `4/7/7s`
+
+结论：
+- 这些优化有效，但只是 **几乎免费的小提速**，不是数量级变化
+- 当前主瓶颈仍然是 `iter_events()` 的 Python event 构造 + `run_backtest()` 的逐条 dispatch
+- 如果后面要追 `2x~5x`，正确方向仍是：
+  1. raw tuple / batched replay，继续减少 Python 对象层
+  2. `iter_events + OrderBook.apply` 做 Cython/Numba
+  3. 多策略共享同一 window 的 book replay 输出
+
+### 21.2 2026-04-20 Cython POC（OrderBook.apply）
+
+目标：验证这个项目是否适合走 Cython 路线，而不是继续停留在概念层。
+
+实现：
+- 新增 `setup.py` + `pyproject [build-system]`，允许 editable install 时编译 C extension
+- 新增 `src/btc_mm/_cy_orderbook.pyx`
+- `orderbook.py` 中 `OrderBook.apply()` 优先调用 compiled `apply_event()`，失败时自动 fallback 到纯 Python
+- 加入环境变量开关：`BTC_MM_DISABLE_CYTHON=1` 可强制关闭 compiled path，便于 A/B benchmark
+
+验证：
+- `micromamba run -n btc-mm-py311 python -m pip install -e '.[dev]'`
+- 扩展已成功加载：`btc_mm._cy_orderbook.cpython-311-x86_64-linux-gnu.so`
+- `micromamba run -n btc-mm-py311 pytest -q` → `118 passed`
+
+A/B 实测（同一 1h window, MidPrice size=1）：
+- `Cython on`: `4.288s`, `4.311s`, `4.356s`
+- `Cython off`: `4.570s`, `4.600s`, `4.641s`
+- 量级：约 **6%** 提速，结果数值完全一致
+
+结论：
+- `Cython` 在这个 repo **不是无效方向**
+- 但只编译 `OrderBook.apply()` 还不够，收益偏“小而真实”
+- 真正值得继续 Cython 化的下一层应是：
+  1. `iter_events()` 的 batch decode / seq grouping
+  2. `run_backtest()` 的 event dispatch 热循环
+  3. 若仍不够，再看 `simulator.on_trade()` 的 matching path
+
+快速 A/B 命令：
+```bash
+micromamba run -n btc-mm-py311 python - <<'PY'
+import btc_mm.orderbook as ob
+print(ob._apply_event_fast is not None)
+PY
+
+micromamba run -n btc-mm-py311 env BTC_MM_DISABLE_CYTHON=1 python notebooks/compare_phase2_vs_phase3.py
+micromamba run -n btc-mm-py311 python notebooks/compare_phase2_vs_phase3.py
+```
+
+### 21.3 2026-04-20 profile-driven 3× 加速（Stage A + B1 + A2）
+
+动机：用户问"要不要用 C 重写所有主流程"。先按 §20.11.5 教训 **profile 再决定**，
+而不是凭感觉动刀。结论：**不需要 C，Cython + 缓存三步拿到 3×**。
+
+#### Profile baseline（`compare_phase2_vs_phase3.py`，3 configs × 1h window）
+
+`cProfile` tottime top-3：
+- `iter_events` — **11.41s（48%）**，Python batch→pylist→for→tuple→Event 构造
+- `max(dict)` = `best_bid` — **3.28s（14%）**，1.2M 次扫 ~400 档
+- `min(dict)` = `best_ask` — **3.27s（14%）**，1.29M 次扫 ~400 档
+- `sim` + `strategy` 自身加起来 **< 5%**
+
+**关键洞察**：全量 C 改写的对象（sim/strategy）只占 < 5%，
+改完天花板就 5%；真正瓶颈 76% 集中在两处，都天生适合 Cython。
+
+#### 三步落地
+
+**Stage A — BBO eager cache（`orderbook.py`）**
+- `OrderBook` 加 `_best_bid` / `_best_ask` slot 字段
+- `apply()` 末尾一次性计算 `max(bids)` / `min(asks)` 存入缓存
+- `best_bid` / `best_ask` property 改为返回缓存
+- 安全性：grep 确认仓内仅 `apply()` 会动 `bids`/`asks` dict
+- 结果：**18s → 15s（1.17×）**，`microprice()` cumtime 3.68 → 0.37s
+
+**Stage B1 — Cython 化 `iter_events` seq grouping**
+- `_cy_orderbook.pyx` 新增 `build_events_batch()`：typed memoryviews
+  (`const long[:]`, `const double[:]`, `const unsigned char[:]`) 扫一个 batch
+- Python 层用 `batch.column(...).to_numpy(zero_copy_only=False)` 拿数值列
+- `side` 字符串用 `pyarrow.compute.equal(..., "bid").to_numpy().astype(uint8)` 一次性转 bool mask
+- `action` 保持 pylist（仅 seq 边界读一次）
+- Cython 返回完成的 Event 列表 + 跨 batch 延续状态
+- Python fallback 保留：env `BTC_MM_DISABLE_CYTHON=1` 可切换
+- 坑：pyarrow `to_numpy()` 返回只读 buffer → memoryview 必须 `const`（第一次编译忘了，6 tests 报 `buffer source array is read-only`，加 const 后全绿）
+- 结果：`iter_events` tottime **11.51 → 5.12s（2.2×）**，总 **15s → 12s**
+
+**Stage A2 — 增量 BBO in Cython `apply_event`**
+- 签名从 `apply_event(...)` 改为 `apply_event(..., prev_bb, prev_ba) -> (new_bb, new_ba)`
+- snapshot 路径：清空后仍 `max(bids)` / `min(asks)` 重算（正确性优先）
+- update 路径：逐条 update 时增量追踪
+  - 加单：若 `p > cur_bb` 则 `cur_bb = p`
+  - 减档（`size==0`）：若 `p == cur_bb` 则 `rescan_bids = True`
+  - 扫完后 `rescan_bids=True` 才 `max(bids)`，否则直接用 tracked 值
+- `OrderBook.apply()` 接住返回值直接赋 `_best_bid` / `_best_ask`
+- 结果：`max/min` tottime **4.28s → 0**（从 top-15 消失），总 **12s → 6s**
+
+#### 最终对比
+
+| 版本 | Wallclock | cProfile total | `iter_events` tot | `max/min` tot |
+|---|---:|---:|---:|---:|
+| Baseline | 18s | 23.6s | 11.41s | 6.55s |
+| + Stage A | 15s | 21.4s | 11.51s | 4.30s |
+| + B1 | 12s | 14.8s | 5.12s | 4.28s |
+| **+ A2** | **6s** | **10.2s** | 5.07s | **~0** |
+
+**端到端 3× wallclock**，**数值全部相同**（fills/PnL/Sharpe/adverse_bps），**118 tests 全过**。
+
+#### 剩余时间分布（post-A2 的 10.2s cProfile）
+- `iter_events` 5.07s（50%）——per-batch pyarrow/numpy 转换 + generator yield overhead
+- `apply` 1.33s（13%）
+- `heapq.merge` + `run_backtest` dispatch 1.05s
+- `strategy` + `sim` 自身 ~0.9s
+- `microprice` 0.30s
+
+#### 教训 / 纪律
+
+1. **"要不要用 C 重写"问题：先 profile**。§20.11.5 已有相同教训，这次同样适用。
+   没 profile 就动全量 C 改写 = 1–2 周工作量换 < 5% 边际（被改对象不是热点）。
+2. **Cython ≈ 80–95% of C 的性能、10% 的工作量**。这个项目的瓶颈（循环+dict+numpy
+   interop）全都是 Cython 的舒适区，没有"非 C 不可"的场景。
+3. **Stage A 看起来只 1.17× 不够亮眼，但为后续解锁 A2**：先把 BBO 从 property
+   改成字段，A2 的"增量追踪 + 返回新 BBO"才能干净落地。先后顺序有意义。
+4. **过度优化警戒线**：3× 之后继续挤 `iter_events` 剩余 50% 的边际收益骤降，
+   要做的是 Stage C（shared replay）去 sweep workflow 拿 N×，不是继续砍 iter。
+
+#### 快速回归验证命令
+```bash
+# 编译（改过 .pyx 之后）
+micromamba run -n btc-mm-py311 python -m pip install -e '.[dev]'
+
+# 回归
+micromamba run -n btc-mm-py311 pytest -q tests/             # 118 passed
+micromamba run -n btc-mm-py311 python notebooks/compare_phase2_vs_phase3.py
+# 期待 fills=1756/2073/2268, PnL=+0.55/+3.05/+4.77, Sharpe=+1.75/+13.85/+36.08
+
+# A/B: 强制关 Cython 对照
+micromamba run -n btc-mm-py311 env BTC_MM_DISABLE_CYTHON=1 \
+    python notebooks/compare_phase2_vs_phase3.py
+
+# 继续 profile
+micromamba run -n btc-mm-py311 python -m cProfile -o profiling/prof.out \
+    notebooks/compare_phase2_vs_phase3.py
+micromamba run -n btc-mm-py311 python -c \
+    "import pstats; pstats.Stats('profiling/prof.out').strip_dirs().sort_stats('tottime').print_stats(15)"
+```
+
 ---
 
 ## 22. 命令速查
 
 ```bash
-# 激活环境
-source .venv/bin/activate
+# 当前机器建议使用 micromamba
+micromamba activate btc-mm-py311
+
+# 或单次执行
+micromamba run -n btc-mm-py311 python -V
 
 # Ingest
-python -m btc_mm.ingest trades --day 2026-01-01
-python -m btc_mm.ingest trades              # 全月
-python -m btc_mm.ingest ob --day 2026-01-01
-python -m btc_mm.ingest ob --overwrite      # 重跑
+micromamba run -n btc-mm-py311 python -m btc_mm.ingest trades --day 2026-01-01
+micromamba run -n btc-mm-py311 python -m btc_mm.ingest trades              # 全月
+micromamba run -n btc-mm-py311 python -m btc_mm.ingest ob --day 2026-01-01
+micromamba run -n btc-mm-py311 python -m btc_mm.ingest ob --overwrite      # 重跑
 
 # 快速 peek parquet
-python -c "import polars as pl; print(pl.scan_parquet('data/processed/ob/2026-01-01.parquet').head(5).collect())"
+micromamba run -n btc-mm-py311 python -c "import polars as pl; print(pl.scan_parquet('data/processed/ob/2026-01-01.parquet').head(5).collect())"
 
 # 抽查原始 tar.gz 完整性
 tar -tzf "data/raw/ob/BTC-USDT-SWAP-L2orderbook-400lv-2026-01-01.tar.gz" > /dev/null && echo OK
 
 # 跑策略对比（1 小时窗口）
-.venv/bin/python notebooks/compare_phase2_vs_phase3.py
-.venv/bin/python notebooks/compare_phase3_vs_phase4.py
+micromamba run -n btc-mm-py311 python notebooks/compare_phase2_vs_phase3.py
+micromamba run -n btc-mm-py311 python notebooks/compare_phase3_vs_phase4.py
 
 # 后台跑长任务（记得 -u 避免 buffer 吞日志）
-caffeinate -i bash -c '.venv/bin/python -u notebooks/fullday_phase2_vs_phase3.py' > logs/run.log 2>&1 &
+micromamba run -n btc-mm-py311 python -u notebooks/fullday_phase2_vs_phase3.py > logs/run.log 2>&1 &
 
 # 所有测试
-.venv/bin/pytest tests/ -v
+micromamba run -n btc-mm-py311 pytest -q
 
 # 磁盘空间
 df -h /
 du -sh data/processed/*
 ```
+
+---
+
+## 23. 2026-04-21 暂停与交接结论
+
+这次先暂停项目，原因不是“还差一点点调参就能成”，而是到目前为止，
+**最重要的反证已经基本出现了**：
+
+1. 旧的 `MidPrice s=20 @ $500k`“SR 王”结论只成立于早期 1h sweep，不足以支撑连续运行
+2. 连续天 / full-month 方向真正暴露出来的是 inventory blow-up，而不是 skew 不够精细
+3. 7 天 rescue sweep 里，linear skew 和 sigma-adaptive skew 都没有救回来
+4. toxicity filter 有帮助，但最好配置仍没超过 cap-only baseline
+5. 目前唯一值得继续认真验证的是 `capped baseline + real daily stop`，但它还没有 full-month 证据
+
+给后续接手者的正式入口：
+
+- 先读 [`docs/pause-summary-2026-04-21.md`](pause-summary-2026-04-21.md)
+- 再看本日志 §20.10 之后的 full-month / rescue path 相关记录
+- 性能方面直接从 §21.1–§21.3 继续，不需要再回到“全量 C 重写”的讨论
+
+这次交接会保留 sweep notebook、小体积结果 parquet、性能优化代码和文档；
+`profiling/` 与 `results/intraday_baseline/` 这类本地中间产物不进仓库历史。

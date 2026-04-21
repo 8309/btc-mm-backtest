@@ -8,9 +8,26 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+import os
 from pathlib import Path
 
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
+
+if os.environ.get("BTC_MM_DISABLE_CYTHON") == "1":
+    _apply_event_fast = None
+    _build_events_batch_fast = None
+else:
+    try:
+        from btc_mm._cy_orderbook import apply_event as _apply_event_fast
+    except ImportError:
+        _apply_event_fast = None
+    try:
+        from btc_mm._cy_orderbook import build_events_batch as _build_events_batch_fast
+    except ImportError:
+        _build_events_batch_fast = None
 
 # (price, size, num_orders). size == 0.0 means "remove this level".
 LevelUpdate = tuple[float, float, int]
@@ -19,7 +36,7 @@ SNAPSHOT = "snapshot"
 UPDATE = "update"
 
 
-@dataclass
+@dataclass(slots=True)
 class Event:
     ts: int
     seq: int
@@ -28,29 +45,46 @@ class Event:
     asks: list[LevelUpdate]
 
 
-@dataclass
+@dataclass(slots=True)
 class OrderBook:
     bids: dict[float, tuple[float, int]] = field(default_factory=dict)
     asks: dict[float, tuple[float, int]] = field(default_factory=dict)
     ts: int = 0
     seq: int = -1
+    # Cached BBO; recomputed in apply(). Callers must go through apply()
+    # for dict mutations (verified: no external writers in repo).
+    _best_bid: float | None = None
+    _best_ask: float | None = None
 
     def apply(self, event: Event) -> None:
-        if event.action == SNAPSHOT:
-            self.bids.clear()
-            self.asks.clear()
-        _apply_side(self.bids, event.bids)
-        _apply_side(self.asks, event.asks)
+        if _apply_event_fast is not None:
+            self._best_bid, self._best_ask = _apply_event_fast(
+                self.bids,
+                self.asks,
+                event.action,
+                event.bids,
+                event.asks,
+                self._best_bid,
+                self._best_ask,
+            )
+        else:
+            if event.action == SNAPSHOT:
+                self.bids.clear()
+                self.asks.clear()
+            _apply_side(self.bids, event.bids)
+            _apply_side(self.asks, event.asks)
+            self._best_bid = max(self.bids) if self.bids else None
+            self._best_ask = min(self.asks) if self.asks else None
         self.ts = event.ts
         self.seq = event.seq
 
     @property
     def best_bid(self) -> float | None:
-        return max(self.bids) if self.bids else None
+        return self._best_bid
 
     @property
     def best_ask(self) -> float | None:
-        return min(self.asks) if self.asks else None
+        return self._best_ask
 
     @property
     def mid(self) -> float | None:
@@ -102,7 +136,7 @@ def _apply_side(
 
 def iter_events(
     parquet_path: Path | str,
-    batch_size: int = 100_000,
+    batch_size: int = 20_000,
     start_ts: int | None = None,
     end_ts: int | None = None,
 ) -> Iterator[Event]:
@@ -110,24 +144,50 @@ def iter_events(
 
     Rows are expected to be sorted by `seq` (true for output of `ingest.ob`).
 
-    If `start_ts`/`end_ts` are given, applies a parquet-level predicate
-    pushdown: row groups whose [ts_min, ts_max] don't overlap [start_ts, end_ts)
-    are skipped entirely without being read from disk. This is a ~10-20× speedup
-    for windowed queries on large daily files.
+    If `start_ts`/`end_ts` are given, uses row-group-level metadata to skip
+    non-overlapping groups, then streams batches via `iter_batches` and
+    applies the ts mask per batch. This keeps peak per-process memory
+    bounded (vs `read_table` which would load the entire filtered table
+    into memory at once).
     """
     cols = ["ts", "seq", "action", "side", "price", "size", "num_orders"]
+    pf = pq.ParquetFile(str(parquet_path))
 
     if start_ts is not None or end_ts is not None:
-        # Pyarrow DNF filter: outer list = OR, inner list = AND.
-        clause: list[tuple] = []
-        if start_ts is not None:
-            clause.append(("ts", ">=", start_ts))
-        if end_ts is not None:
-            clause.append(("ts", "<", end_ts))
-        table = pq.read_table(str(parquet_path), columns=cols, filters=[clause])
-        batches = table.to_batches(max_chunksize=batch_size)
+        # Prune whole row groups whose ts range doesn't overlap window.
+        ts_col_idx = pf.schema_arrow.get_field_index("ts")
+        keep_groups: list[int] = []
+        for g in range(pf.num_row_groups):
+            stats = pf.metadata.row_group(g).column(ts_col_idx).statistics
+            if stats is None:
+                keep_groups.append(g)
+                continue
+            lo = stats.min
+            hi = stats.max
+            if end_ts is not None and lo >= end_ts:
+                continue
+            if start_ts is not None and hi < start_ts:
+                continue
+            keep_groups.append(g)
+
+        def _batches():
+            for g in keep_groups:
+                sub = pf.read_row_group(g, columns=cols)
+                for b in sub.to_batches(max_chunksize=batch_size):
+                    ts_arr = b.column("ts").to_numpy(zero_copy_only=False)
+                    if start_ts is not None and end_ts is not None:
+                        mask = (ts_arr >= start_ts) & (ts_arr < end_ts)
+                    elif start_ts is not None:
+                        mask = ts_arr >= start_ts
+                    else:
+                        mask = ts_arr < end_ts
+                    if mask.all():
+                        yield b
+                    elif mask.any():
+                        yield b.filter(pa.array(mask))
+
+        batches = _batches()
     else:
-        pf = pq.ParquetFile(str(parquet_path))
         batches = pf.iter_batches(batch_size=batch_size, columns=cols)
 
     cur_seq = -1
@@ -136,29 +196,48 @@ def iter_events(
     cur_bids: list[LevelUpdate] = []
     cur_asks: list[LevelUpdate] = []
 
-    for batch in batches:
-        tss = batch.column("ts").to_pylist()
-        seqs = batch.column("seq").to_pylist()
-        actions = batch.column("action").to_pylist()
-        sides = batch.column("side").to_pylist()
-        prices = batch.column("price").to_pylist()
-        sizes = batch.column("size").to_pylist()
-        orders = batch.column("num_orders").to_pylist()
-        for i in range(len(seqs)):
-            s = seqs[i]
-            if s != cur_seq:
-                if cur_seq != -1:
-                    yield Event(cur_ts, cur_seq, cur_action, cur_bids, cur_asks)
-                cur_seq = s
-                cur_ts = tss[i]
-                cur_action = actions[i]
-                cur_bids = []
-                cur_asks = []
-            tup = (prices[i], sizes[i], orders[i])
-            if sides[i] == "bid":
-                cur_bids.append(tup)
-            else:
-                cur_asks.append(tup)
+    if _build_events_batch_fast is not None:
+        for batch in batches:
+            tss = batch.column("ts").to_numpy(zero_copy_only=False)
+            seqs = batch.column("seq").to_numpy(zero_copy_only=False)
+            prices = batch.column("price").to_numpy(zero_copy_only=False)
+            sizes = batch.column("size").to_numpy(zero_copy_only=False)
+            orders = batch.column("num_orders").to_numpy(zero_copy_only=False)
+            actions = batch.column("action").to_pylist()
+            sides_is_bid = pc.equal(batch.column("side"), "bid").to_numpy(
+                zero_copy_only=False
+            ).astype(np.uint8)
+
+            out_events: list[Event] = []
+            cur_seq, cur_ts, cur_action, cur_bids, cur_asks = _build_events_batch_fast(
+                tss, seqs, actions, sides_is_bid, prices, sizes, orders,
+                cur_seq, cur_ts, cur_action, cur_bids, cur_asks, out_events, Event,
+            )
+            yield from out_events
+    else:
+        for batch in batches:
+            tss = batch.column("ts").to_pylist()
+            seqs = batch.column("seq").to_pylist()
+            actions = batch.column("action").to_pylist()
+            sides = batch.column("side").to_pylist()
+            prices = batch.column("price").to_pylist()
+            sizes = batch.column("size").to_pylist()
+            orders = batch.column("num_orders").to_pylist()
+            for i in range(len(seqs)):
+                s = seqs[i]
+                if s != cur_seq:
+                    if cur_seq != -1:
+                        yield Event(cur_ts, cur_seq, cur_action, cur_bids, cur_asks)
+                    cur_seq = s
+                    cur_ts = tss[i]
+                    cur_action = actions[i]
+                    cur_bids = []
+                    cur_asks = []
+                tup = (prices[i], sizes[i], orders[i])
+                if sides[i] == "bid":
+                    cur_bids.append(tup)
+                else:
+                    cur_asks.append(tup)
 
     if cur_seq != -1:
         yield Event(cur_ts, cur_seq, cur_action, cur_bids, cur_asks)

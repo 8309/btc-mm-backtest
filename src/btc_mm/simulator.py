@@ -37,7 +37,7 @@ BID = "bid"
 ASK = "ask"
 
 
-@dataclass
+@dataclass(slots=True)
 class MakerOrder:
     order_id: int
     side: str
@@ -49,7 +49,7 @@ class MakerOrder:
     is_alive: bool = True
 
 
-@dataclass
+@dataclass(slots=True)
 class Fill:
     order_id: int
     ts: int
@@ -59,7 +59,7 @@ class Fill:
     rebate: float
 
 
-@dataclass
+@dataclass(slots=True)
 class TradeEvent:
     ts: int
     side: str          # taker side: "buy" or "sell"
