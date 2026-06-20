@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 
-from btc_mm.simulator import Fill
+from btc_mm.simulator import Fill, TakerFill
 
 MS_PER_YEAR = 365.0 * 24 * 60 * 60 * 1000.0
 
@@ -121,6 +121,24 @@ def fill_summary(fills: list[Fill]) -> dict:
         "bid_size_total": sum(f.size for f in bids),
         "ask_size_total": sum(f.size for f in asks),
         "rebate_usdt": total_rebate,
+    }
+
+
+def taker_summary(fills: list[TakerFill], contract_size: float) -> dict:
+    buys = [f for f in fills if f.side == "buy"]
+    sells = [f for f in fills if f.side == "sell"]
+    notional = sum(f.price * f.size * contract_size for f in fills)
+    total_size = sum(f.size for f in fills)
+    return {
+        "n_taker_fills": len(fills),
+        "n_taker_buys": len(buys),
+        "n_taker_sells": len(sells),
+        "buy_size_total": sum(f.size for f in buys),
+        "sell_size_total": sum(f.size for f in sells),
+        "notional_usdt": notional,
+        "fee_usdt": sum(f.fee for f in fills),
+        "avg_price": notional / (total_size * contract_size) if total_size > 0 else None,
+        "partial_fill_count": sum(1 for f in fills if not f.fully_filled),
     }
 
 
@@ -236,6 +254,7 @@ class Report:
     turnover: dict
     fills: dict
     inventory: dict
+    taker: dict
     adverse: dict
     duration_h: float
     sample_interval_ms: int
@@ -259,6 +278,14 @@ class Report:
             f"(leverage {self.inventory['peak_leverage_x']:.2f}×)",
             f"  Final inv      : {self.inventory['final_inv']:+.1f} contracts",
         ]
+        if self.taker.get("n_taker_fills", 0):
+            lines.extend([
+                "-" * 62,
+                f"  Taker fills    : {self.taker['n_taker_fills']:,} "
+                f"(buy {self.taker['n_taker_buys']:,} / sell {self.taker['n_taker_sells']:,})",
+                f"  Taker notional : {self.taker['notional_usdt']:,.0f} USDT",
+                f"  Taker fee      : {self.taker['fee_usdt']:+.4f} USDT",
+            ])
         if self.adverse:
             lines.append("-" * 62)
             lines.append("  Adverse fill (bps, positive = we got picked off):")
@@ -281,6 +308,7 @@ def compute_report(
     """Compute a full Report from backtest output."""
     samples = backtest_summary["pnl_samples"]
     fills = backtest_summary["fills"]
+    taker_fills = backtest_summary.get("taker_fills", [])
     interval_ms = backtest_summary["pnl_snapshot_ms"]
 
     df = pnl_to_frame(samples, capital_usdt)
@@ -304,6 +332,7 @@ def compute_report(
         turnover=turnover_summary(fills, contract_size, capital_usdt),
         fills=fill_summary(fills),
         inventory=inventory_summary(df, final_mid, contract_size, capital_usdt),
+        taker=taker_summary(taker_fills, contract_size),
         adverse=adverse,
         duration_h=duration_h,
         sample_interval_ms=interval_ms,

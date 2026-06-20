@@ -263,3 +263,100 @@ def test_trade_rejects_bad_side():
     sim = _make_sim()
     with pytest.raises(ValueError):
         sim.on_trade(TradeEvent(ts=0, side="both", price=100.0, size=1.0))
+
+
+# ---------- explicit taker execution ----------
+
+def _make_depth_sim(latency_ms: int = 0) -> MakerSimulator:
+    sim = MakerSimulator(
+        latency_ms=latency_ms,
+        fee_rate_bps=-0.5,
+        contract_size=0.01,
+        tick_size=0.1,
+    )
+    sim.current_ts = 0
+    sim.on_book_event(BookEvent(
+        ts=0, seq=0, action=SNAPSHOT,
+        bids=[(100.0, 100.0, 5), (99.9, 200.0, 10)],
+        asks=[(100.1, 10.0, 2), (100.2, 20.0, 3), (100.5, 100.0, 5)],
+    ))
+    return sim
+
+
+def test_take_buy_sweeps_asks_and_records_vwap_fee_inventory():
+    sim = _make_depth_sim()
+    sim.take("buy", 25.0, taker_fee_bps=2.0)
+    sim.step_to(0)
+    assert len(sim.taker_fills) == 1
+    f = sim.taker_fills[0]
+    expected_px = (100.1 * 10.0 + 100.2 * 15.0) / 25.0
+    expected_notional = expected_px * 25.0 * 0.01
+    expected_fee = expected_notional * 0.0002
+    assert f.side == "buy"
+    assert f.price == pytest.approx(expected_px)
+    assert f.size == pytest.approx(25.0)
+    assert f.fee == pytest.approx(expected_fee)
+    assert f.fully_filled is True
+    assert sim.inventory == pytest.approx(25.0)
+    assert sim.cash == pytest.approx(-expected_notional - expected_fee)
+    assert len(sim.fills) == 0
+
+
+def test_take_sell_sweeps_bids_and_records_cash_inventory():
+    sim = _make_depth_sim()
+    sim.take("sell", 150.0, taker_fee_bps=2.0)
+    sim.step_to(0)
+    f = sim.taker_fills[0]
+    expected_px = (100.0 * 100.0 + 99.9 * 50.0) / 150.0
+    expected_notional = expected_px * 150.0 * 0.01
+    expected_fee = expected_notional * 0.0002
+    assert f.side == "sell"
+    assert f.price == pytest.approx(expected_px)
+    assert f.size == pytest.approx(150.0)
+    assert sim.inventory == pytest.approx(-150.0)
+    assert sim.cash == pytest.approx(expected_notional - expected_fee)
+
+
+def test_take_partial_fill_when_book_depth_insufficient():
+    sim = _make_depth_sim()
+    sim.take("buy", 500.0, taker_fee_bps=2.0)
+    sim.step_to(0)
+    f = sim.taker_fills[0]
+    assert f.requested_size == pytest.approx(500.0)
+    assert f.size == pytest.approx(130.0)
+    assert f.fully_filled is False
+
+
+def test_take_respects_max_slippage_ticks():
+    sim = _make_depth_sim()
+    sim.take("buy", 50.0, taker_fee_bps=2.0, max_slippage_ticks=2)
+    sim.step_to(0)
+    f = sim.taker_fills[0]
+    # best ask is 100.1; cap at 100.3 permits 100.1 and 100.2 only.
+    assert f.size == pytest.approx(30.0)
+    assert f.fully_filled is False
+    assert f.price == pytest.approx((100.1 * 10.0 + 100.2 * 20.0) / 30.0)
+
+
+def test_take_is_delayed_by_latency():
+    sim = _make_depth_sim(latency_ms=5)
+    sim.current_ts = 0
+    sim.take("buy", 10.0, taker_fee_bps=2.0)
+    sim.current_ts = 4
+    sim.step_to(4)
+    assert sim.taker_fills == []
+    sim.current_ts = 5
+    sim.step_to(5)
+    assert len(sim.taker_fills) == 1
+
+
+def test_take_rejects_bad_params():
+    sim = _make_depth_sim()
+    with pytest.raises(ValueError):
+        sim.take("hold", 1.0)
+    with pytest.raises(ValueError):
+        sim.take("buy", 0.0)
+    with pytest.raises(ValueError):
+        sim.take("buy", 1.0, taker_fee_bps=-1.0)
+    with pytest.raises(ValueError):
+        sim.take("buy", 1.0, max_slippage_ticks=-1.0)

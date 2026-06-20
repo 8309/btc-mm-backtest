@@ -8,9 +8,11 @@ from btc_mm.simulator import MakerSimulator, TradeEvent
 from btc_mm.strategy import (
     DrawdownStopStrategy,
     InventoryAwareStrategy,
+    LayeredQuoteStrategy,
     MicropriceEventDrivenStrategy,
     MidPriceStrategy,
     MultiLevelSkewStrategy,
+    TrendTakerOverlayStrategy,
 )
 
 
@@ -1166,3 +1168,647 @@ def test_p55_daily_stop_rejects_bad_params():
         MultiLevelSkewStrategy(daily_stop_usdt=-100)
     with pytest.raises(ValueError):
         MultiLevelSkewStrategy(daily_stop_taker_fee_bps=-1.0)
+
+
+# ---------- LayeredQuoteStrategy (Phase 6) ----------
+
+
+def test_layered_size_taper_at_zero_inventory():
+    """q=0 → all 5 levels at full base size on both sides."""
+    strat = LayeredQuoteStrategy(
+        n_levels=5, base_size=20.0, q_step=50.0, q_width=50.0,
+    )
+    bid_sizes = strat._level_sizes(0.0, "bid")
+    ask_sizes = strat._level_sizes(0.0, "ask")
+    assert bid_sizes == [20.0, 20.0, 20.0, 20.0, 20.0]
+    assert ask_sizes == [20.0, 20.0, 20.0, 20.0, 20.0]
+
+
+def test_layered_size_taper_long_decays_bid_front_first():
+    """q=50 → L0 fully gone, L1-L4 still full. Ask side unchanged."""
+    strat = LayeredQuoteStrategy(
+        n_levels=5, base_size=20.0, q_step=50.0, q_width=50.0,
+    )
+    bid_sizes = strat._level_sizes(50.0, "bid")
+    ask_sizes = strat._level_sizes(50.0, "ask")
+    assert bid_sizes[0] == pytest.approx(0.0)
+    assert bid_sizes[1:] == [20.0, 20.0, 20.0, 20.0]
+    assert ask_sizes == [20.0, 20.0, 20.0, 20.0, 20.0]
+
+
+def test_layered_size_taper_partial_decay_within_window():
+    """q=25 → L0 half, L1-L4 full (still at base since q_start_1 = 50)."""
+    strat = LayeredQuoteStrategy(
+        n_levels=5, base_size=20.0, q_step=50.0, q_width=50.0,
+    )
+    bid_sizes = strat._level_sizes(25.0, "bid")
+    assert bid_sizes[0] == pytest.approx(10.0)
+    assert bid_sizes[1:] == [20.0, 20.0, 20.0, 20.0]
+
+
+def test_layered_size_taper_progression_through_levels():
+    """Step through q=0/50/100/150/200/250 → exposure peels back level by level."""
+    strat = LayeredQuoteStrategy(
+        n_levels=5, base_size=20.0, q_step=50.0, q_width=50.0,
+    )
+    expected = {
+        0:   [20.0, 20.0, 20.0, 20.0, 20.0],
+        50:  [ 0.0, 20.0, 20.0, 20.0, 20.0],
+        100: [ 0.0,  0.0, 20.0, 20.0, 20.0],
+        150: [ 0.0,  0.0,  0.0, 20.0, 20.0],
+        200: [ 0.0,  0.0,  0.0,  0.0, 20.0],
+        250: [ 0.0,  0.0,  0.0,  0.0,  0.0],
+    }
+    for q, exp in expected.items():
+        got = strat._level_sizes(float(q), "bid")
+        assert got == pytest.approx(exp), f"q={q}: got {got}, expected {exp}"
+
+
+def test_layered_size_taper_short_decays_ask_symmetric():
+    """q=-50 → ask L0 fully gone, bid side unchanged."""
+    strat = LayeredQuoteStrategy(
+        n_levels=5, base_size=20.0, q_step=50.0, q_width=50.0,
+    )
+    bid_sizes = strat._level_sizes(-50.0, "bid")
+    ask_sizes = strat._level_sizes(-50.0, "ask")
+    assert bid_sizes == [20.0, 20.0, 20.0, 20.0, 20.0]
+    assert ask_sizes[0] == pytest.approx(0.0)
+    assert ask_sizes[1:] == [20.0, 20.0, 20.0, 20.0]
+
+
+def test_layered_taper_natural_zero_beyond_cap():
+    """q > n_levels*q_step → taper formula naturally returns all zeros (no hard kill needed)."""
+    strat = LayeredQuoteStrategy(
+        n_levels=5, base_size=20.0, q_step=50.0, q_width=50.0,
+    )
+    # natural cap = 5 * 50 = 250; q=300 is beyond, taper gives 0 for each level
+    bid_sizes = strat._level_sizes(300.0, "bid")
+    ask_sizes = strat._level_sizes(300.0, "ask")
+    assert bid_sizes == [0.0, 0.0, 0.0, 0.0, 0.0]
+    assert ask_sizes == [20.0, 20.0, 20.0, 20.0, 20.0]
+
+
+def test_layered_quotes_5_levels_at_zero_inventory():
+    """Full deployment: 5 bids descending from BBO, 5 asks ascending."""
+    sim = _make_sim()
+    strat = LayeredQuoteStrategy(
+        n_levels=5, base_size=20.0, level_spacing_ticks=1.0,
+        q_step=50.0, q_width=50.0, requote_ms=0,
+    )
+    strat.on_event(0, sim)
+    sim.step_to(0)
+    bids, asks = _alive_orders_sorted(sim)
+    assert len(bids) == 5 and len(asks) == 5
+    bid_prices = sorted([o.price for o in bids], reverse=True)
+    ask_prices = sorted([o.price for o in asks])
+    assert bid_prices == pytest.approx([100.0, 99.9, 99.8, 99.7, 99.6])
+    assert ask_prices == pytest.approx([100.1, 100.2, 100.3, 100.4, 100.5])
+    assert all(o.size == pytest.approx(20.0) for o in bids)
+    assert all(o.size == pytest.approx(20.0) for o in asks)
+
+
+def test_layered_quotes_skip_zero_size_levels():
+    """At q=100, L0 + L1 of bid side are 0 → only 3 bids placed, 5 asks."""
+    sim = _make_sim()
+    sim.inventory = 100.0
+    strat = LayeredQuoteStrategy(
+        n_levels=5, base_size=20.0, level_spacing_ticks=1.0,
+        q_step=50.0, q_width=50.0, requote_ms=0,
+    )
+    strat.on_event(0, sim)
+    sim.step_to(0)
+    bids, asks = _alive_orders_sorted(sim)
+    assert len(bids) == 3
+    assert len(asks) == 5
+    # The 3 surviving bids are L2, L3, L4 -> prices 99.8 / 99.7 / 99.6
+    bid_prices = sorted([o.price for o in bids], reverse=True)
+    assert bid_prices == pytest.approx([99.8, 99.7, 99.6])
+
+
+def test_layered_quotes_no_bids_beyond_natural_cap():
+    """q > n_levels*q_step: taper zeroes all bid sizes, only asks placed."""
+    sim = _make_sim()
+    sim.inventory = 300.0
+    strat = LayeredQuoteStrategy(
+        n_levels=5, base_size=20.0, level_spacing_ticks=1.0,
+        q_step=50.0, q_width=50.0, requote_ms=0,
+    )
+    strat.on_event(0, sim)
+    sim.step_to(0)
+    bids, asks = _alive_orders_sorted(sim)
+    assert len(bids) == 0
+    assert len(asks) == 5
+
+
+def test_layered_spread_anomaly_cancels_all():
+    """Spread > spread_filter → cancel all, place nothing."""
+    sim = _make_sim()
+    strat = LayeredQuoteStrategy(
+        n_levels=5, base_size=20.0, level_spacing_ticks=1.0,
+        q_step=50.0, q_width=50.0, requote_ms=0,
+        spread_filter_ticks=10,
+    )
+    # First, place quotes normally
+    strat.on_event(0, sim)
+    sim.step_to(0)
+    assert len(strat._bid_order_ids) == 5
+    # Now widen spread to 20 ticks → should cancel all
+    _apply_book_update(
+        sim, ts=1, seq=1,
+        asks=[(102.0, 50.0, 5), (100.1, 0.0, 0)],
+    )
+    strat.on_event(1, sim)
+    sim.step_to(1)
+    bids, asks = _alive_orders_sorted(sim)
+    assert len(bids) == 0 and len(asks) == 0
+
+
+def test_layered_respects_requote_timer():
+    """Within requote_ms window, on_event is a no-op."""
+    sim = _make_sim()
+    strat = LayeredQuoteStrategy(
+        n_levels=5, base_size=20.0, requote_ms=100,
+        q_step=50.0, q_width=50.0,
+    )
+    strat.on_event(0, sim)
+    first_ids = list(strat._bid_order_ids)
+    # 50ms later — too soon
+    strat.on_event(50, sim)
+    assert list(strat._bid_order_ids) == first_ids
+    # 150ms later — should refresh
+    strat.on_event(150, sim)
+    assert list(strat._bid_order_ids) != first_ids
+
+
+def test_layered_custom_base_sizes_per_level():
+    """base_sizes overrides uniform base_size, each level decays from its own base."""
+    strat = LayeredQuoteStrategy(
+        n_levels=5, base_sizes=[20.0, 14.0, 10.0, 7.0, 5.0],
+        q_step=50.0, q_width=50.0,
+    )
+    sizes_q0 = strat._level_sizes(0.0, "bid")
+    assert sizes_q0 == [20.0, 14.0, 10.0, 7.0, 5.0]
+    sizes_q50 = strat._level_sizes(50.0, "bid")
+    assert sizes_q50 == [0.0, 14.0, 10.0, 7.0, 5.0]
+    sizes_q100 = strat._level_sizes(100.0, "bid")
+    assert sizes_q100 == [0.0, 0.0, 10.0, 7.0, 5.0]
+
+
+def test_layered_rejects_bad_params():
+    with pytest.raises(ValueError):
+        LayeredQuoteStrategy(n_levels=0)
+    with pytest.raises(ValueError):
+        LayeredQuoteStrategy(base_size=0)
+    with pytest.raises(ValueError):
+        LayeredQuoteStrategy(base_size=-1)
+    with pytest.raises(ValueError):
+        LayeredQuoteStrategy(q_step=0)
+    with pytest.raises(ValueError):
+        LayeredQuoteStrategy(q_width=0)
+    with pytest.raises(ValueError):
+        LayeredQuoteStrategy(level_spacing_ticks=0)
+    with pytest.raises(ValueError):
+        LayeredQuoteStrategy(spread_filter_ticks=0)
+    # base_sizes length mismatch
+    with pytest.raises(ValueError):
+        LayeredQuoteStrategy(n_levels=5, base_sizes=[20.0, 20.0])
+    # base_sizes negative entry
+    with pytest.raises(ValueError):
+        LayeredQuoteStrategy(n_levels=3, base_sizes=[20.0, -1.0, 20.0])
+    with pytest.raises(ValueError):
+        LayeredQuoteStrategy(fill_halflife_ms=0)
+    with pytest.raises(ValueError):
+        LayeredQuoteStrategy(max_retreat_ticks=-1)
+    with pytest.raises(ValueError):
+        LayeredQuoteStrategy(max_front_amp=0.5)
+
+
+# ---------- LayeredQuoteStrategy — fill rate + retreat/amp ----------
+
+
+def test_layered_fill_rate_zero_at_start():
+    """Before any fills, both EWMA fill rates are 0."""
+    strat = LayeredQuoteStrategy(n_levels=5, base_size=20.0)
+    assert strat._bid_fill_ewma == 0.0
+    assert strat._ask_fill_ewma == 0.0
+
+
+def test_layered_fill_rate_updates_on_bid_fill():
+    """Positive inventory delta → bid EWMA rises, ask EWMA decays."""
+    strat = LayeredQuoteStrategy(n_levels=5, base_size=20.0, fill_halflife_ms=1000)
+    strat._update_fill_rate(0, 0.0)       # initialise
+    strat._update_fill_rate(1000, 20.0)   # +20 inventory = bid fill
+    assert strat._bid_fill_ewma > 0.0
+    assert strat._ask_fill_ewma == 0.0
+
+
+def test_layered_fill_rate_updates_on_ask_fill():
+    """Negative inventory delta → ask EWMA rises, bid EWMA decays."""
+    strat = LayeredQuoteStrategy(n_levels=5, base_size=20.0, fill_halflife_ms=1000)
+    strat._update_fill_rate(0, 0.0)
+    strat._update_fill_rate(1000, -20.0)  # -20 = ask fill
+    assert strat._ask_fill_ewma > 0.0
+    assert strat._bid_fill_ewma == 0.0
+
+
+def test_layered_retreat_signal_zero_at_rest():
+    """With no fills and zero inventory, all signals are 0 and amp is 1."""
+    strat = LayeredQuoteStrategy(
+        n_levels=5, base_size=20.0,
+        max_retreat_ticks=5.0, max_front_amp=3.0,
+    )
+    bid_ret, bid_amp, ask_ret, ask_amp = strat._retreat_amp_signal(0.0)
+    assert bid_ret == pytest.approx(0.0)
+    assert ask_ret == pytest.approx(0.0)
+    assert bid_amp == pytest.approx(1.0)
+    assert ask_amp == pytest.approx(1.0)
+
+
+def test_layered_retreat_signal_full_at_natural_cap():
+    """At inv = n_levels * q_step, bid signal maxes out (q_ratio=1).
+
+    Reversed-amp design: accumulation side L0 is damped (< 1), not amplified.
+    damp = 1 / (1 + (max_front_amp - 1) * signal) = 1 / (1 + 2*1) = 1/3.
+    """
+    strat = LayeredQuoteStrategy(
+        n_levels=5, base_size=20.0, q_step=50.0,
+        max_retreat_ticks=5.0, max_front_amp=3.0,
+    )
+    bid_ret, bid_damp, ask_ret, ask_damp = strat._retreat_amp_signal(250.0)
+    assert bid_ret   == pytest.approx(5.0)          # full retreat on bid (accumulating side)
+    assert bid_damp  == pytest.approx(1.0 / 3.0)   # bid L0 shrinks to 1/3 when long
+    assert ask_ret   == pytest.approx(0.0)          # ask not retreating (not short)
+    assert ask_damp  == pytest.approx(1.0)          # ask L0 unchanged (not short)
+
+
+def test_layered_retreat_shifts_bid_positions():
+    """With full bid-signal, bid prices shift back by max_retreat_ticks ticks."""
+    sim = _make_sim()
+    sim.inventory = 250.0   # at natural cap → full signal
+    strat = LayeredQuoteStrategy(
+        n_levels=3, base_size=20.0, level_spacing_ticks=1.0,
+        q_step=50.0, q_width=50.0,
+        max_retreat_ticks=5.0, max_front_amp=1.0,
+        requote_ms=0,
+    )
+    # No fill history → signal purely from q_ratio=1
+    strat.on_event(0, sim)
+    sim.step_to(0)
+    bids, asks = _alive_orders_sorted(sim)
+    # bid sizes are 0 at inv=250 (beyond taper natural zero of 5*50=250 for 5-level,
+    # but here n_levels=3 so natural zero = 3*50=150 < 250 → all bid sizes 0)
+    assert len(bids) == 0   # taper has zeroed bids (inv=250 > 3*50=150)
+    assert len(asks) == 3   # asks unaffected
+
+
+def test_layered_damp_reduces_bid_l0_when_long():
+    """With partial long position, bid L0 size < base (damped), deeper levels unchanged.
+
+    inv=125 = n_levels*q_step/2 → bid_signal=0.5, max_front_amp=3.
+    bid_damp = 1 / (1 + (3-1)*0.5) = 1/2 → bid L0 = 20 * 0.5 = 10.
+    ask L0 is unchanged (not short).
+    """
+    sim = _make_sim()
+    sim.inventory = 125.0   # = n_levels*q_step/2 = 250/2 → bid_signal=0.5
+    strat = LayeredQuoteStrategy(
+        n_levels=5, base_size=20.0, level_spacing_ticks=1.0,
+        q_step=50.0, q_width=50.0,
+        max_retreat_ticks=0.0, max_front_amp=3.0,
+        requote_ms=0,
+    )
+    strat.on_event(0, sim)
+    sim.step_to(0)
+    bids, asks = _alive_orders_sorted(sim)
+    bid_sizes_sorted = [o.size for o in sorted(bids, key=lambda o: o.price, reverse=True)]
+    ask_sizes_sorted = [o.size for o in sorted(asks, key=lambda o: o.price)]
+    # L0 bid (100.0) damped: 1/(1 + (3-1)*0.5) = 0.5 → size = 20 * 0.5 = 10
+    assert bid_sizes_sorted[0] == pytest.approx(10.0)
+    # L1 bid (99.9) untouched
+    assert bid_sizes_sorted[1] == pytest.approx(20.0)
+    # ask L0 unchanged (not short)
+    assert ask_sizes_sorted[0] == pytest.approx(20.0)
+
+
+def test_layered_fill_rate_disabled_by_default():
+    """Default max_retreat_ticks=0 / max_front_amp=1 → no position shift."""
+    sim = _make_sim()
+    strat = LayeredQuoteStrategy(
+        n_levels=3, base_size=20.0, level_spacing_ticks=1.0,
+        q_step=50.0, q_width=50.0, requote_ms=0,
+    )
+    # Prime fill EWMA with heavy bid fills
+    strat._bid_fill_ewma = 1000.0
+    strat._ask_fill_ewma = 0.0
+    strat.on_event(0, sim)
+    sim.step_to(0)
+    bids, asks = _alive_orders_sorted(sim)
+    bid_prices = sorted([o.price for o in bids], reverse=True)
+    # Should still be at normal BBO positions (no retreat)
+    assert bid_prices[0] == pytest.approx(100.0)
+    assert all(o.size == pytest.approx(20.0) for o in bids)
+    assert all(o.size == pytest.approx(20.0) for o in asks)
+
+
+# ---------- TrendTakerOverlayStrategy ----------
+
+
+def _make_deep_trend_sim() -> MakerSimulator:
+    sim = MakerSimulator(latency_ms=0.0, fee_rate_bps=-0.5, contract_size=0.01)
+    sim.current_ts = 0
+    sim.on_book_event(BookEvent(
+        ts=0, seq=0, action=SNAPSHOT,
+        bids=[
+            (100.0, 1000.0, 10),
+            (99.9, 1000.0, 10),
+            (99.8, 1000.0, 10),
+            (99.7, 1000.0, 10),
+            (99.6, 1000.0, 10),
+        ],
+        asks=[
+            (100.1, 1000.0, 10),
+            (100.2, 1000.0, 10),
+            (100.3, 1000.0, 10),
+            (100.4, 1000.0, 10),
+            (100.5, 1000.0, 10),
+        ],
+    ))
+    return sim
+
+
+def test_trend_score_detects_up_down_and_range():
+    up = TrendTakerOverlayStrategy(
+        entry_score=0.2, exit_score=0.1,
+        trend_drift_full_ticks=10.0, trend_efficiency_full=0.35,
+    )
+    up._update_mid_history(0, 100.0)
+    up._update_mid_history(1_000, 101.0)
+    assert up._price_score() > 0.9
+    assert up._regime_score() > 0.5
+
+    down = TrendTakerOverlayStrategy(
+        entry_score=0.2, exit_score=0.1,
+        trend_drift_full_ticks=10.0, trend_efficiency_full=0.35,
+    )
+    down._update_mid_history(0, 101.0)
+    down._update_mid_history(1_000, 100.0)
+    assert down._price_score() < -0.9
+
+    noisy = TrendTakerOverlayStrategy(
+        entry_score=0.2, exit_score=0.1,
+        trend_drift_full_ticks=10.0, trend_efficiency_full=0.35,
+    )
+    noisy._update_mid_history(0, 100.0)
+    noisy._update_mid_history(1_000, 101.0)
+    noisy._update_mid_history(2_000, 100.0)
+    assert noisy._price_score() == pytest.approx(0.0)
+
+
+def test_trend_entry_slice_is_limited_by_liquidity():
+    sim = _make_deep_trend_sim()
+    strat = TrendTakerOverlayStrategy(
+        entry_score=0.2,
+        exit_score=0.1,
+        max_taker_pos=600.0,
+        per_trade_risk_usdt=100_000.0,
+        min_slice=1.0,
+        stop_min_ticks=10.0,
+    )
+    size = strat._entry_slice(sim, direction=1, target_abs=600.0, mid=100.05)
+    assert size == pytest.approx(50.0)  # min(50, 5% * top5 depth)
+
+    thin = _make_sim()
+    thin_size = strat._entry_slice(thin, direction=1, target_abs=600.0, mid=100.05)
+    assert thin_size == pytest.approx(2.5)  # 5% of 50 ask contracts
+
+
+def test_trend_maker_guard_cancels_adverse_side_before_taker_entry():
+    sim = _make_deep_trend_sim()
+    strat = TrendTakerOverlayStrategy(
+        entry_score=0.65,
+        exit_score=0.1,
+        maker_off_score=0.25,
+        maker_resume_score=0.1,
+        trend_drift_full_ticks=10.0,
+        trend_efficiency_full=0.35,
+        signal_window_ms=100,
+        maker_requote_ms=0,
+    )
+    strat.on_event(0, sim)
+    sim.step_to(0)
+    bids, asks = _alive_orders_sorted(sim)
+    assert len(bids) == 1 and len(asks) == 1
+
+    _apply_book_update(
+        sim, ts=10, seq=1,
+        bids=[
+            (99.5, 1000.0, 10),
+            (100.0, 0.0, 0),
+            (99.9, 0.0, 0),
+            (99.8, 0.0, 0),
+            (99.7, 0.0, 0),
+            (99.6, 0.0, 0),
+        ],
+        asks=[(99.6, 1000.0, 10), (100.1, 0.0, 0)],
+    )
+    strat.on_event(10, sim)
+    sim.step_to(10)
+
+    bids, asks = _alive_orders_sorted(sim)
+    assert bids == []
+    assert len(asks) == 1
+    assert sim.taker_fills == []
+    assert strat._guarded_maker_side == "bid"
+
+    sim.current_ts = 200
+    strat.on_event(200, sim)
+    sim.step_to(200)
+    bids, asks = _alive_orders_sorted(sim)
+    assert len(bids) == 1 and len(asks) == 1
+    assert strat._guarded_maker_side is None
+
+
+def test_trend_maker_guard_caps_favorable_side_inventory():
+    sim = _make_deep_trend_sim()
+    sim.inventory = -1000.0
+    strat = TrendTakerOverlayStrategy(
+        entry_score=0.65,
+        exit_score=0.1,
+        maker_off_score=0.25,
+        maker_resume_score=0.1,
+        maker_guard_favorable_cap=1000.0,
+        trend_drift_full_ticks=10.0,
+        trend_efficiency_full=0.35,
+        maker_requote_ms=0,
+    )
+    strat.on_event(0, sim)
+    sim.step_to(0)
+
+    _apply_book_update(
+        sim, ts=10, seq=1,
+        bids=[
+            (99.5, 1000.0, 10),
+            (100.0, 0.0, 0),
+            (99.9, 0.0, 0),
+            (99.8, 0.0, 0),
+            (99.7, 0.0, 0),
+            (99.6, 0.0, 0),
+        ],
+        asks=[(99.6, 1000.0, 10), (100.1, 0.0, 0)],
+    )
+    strat.on_event(10, sim)
+    sim.step_to(10)
+
+    bids, asks = _alive_orders_sorted(sim)
+    assert bids == []
+    assert asks == []
+
+
+def test_trend_uptrend_enters_taker_and_cancels_range_maker():
+    sim = _make_deep_trend_sim()
+    strat = TrendTakerOverlayStrategy(
+        entry_score=0.2,
+        exit_score=0.1,
+        trend_drift_full_ticks=1.0,
+        trend_efficiency_full=0.35,
+        min_slice=1.0,
+        entry_interval_ms=0,
+        maker_requote_ms=0,
+        per_trade_risk_usdt=100_000.0,
+        stop_min_ticks=10.0,
+    )
+    strat.on_event(0, sim)
+    sim.step_to(0)
+    assert len([o for o in sim.orders.values() if o.is_alive]) == 2
+
+    strat.on_trade(TradeEvent(ts=10, side="buy", price=101.1, size=1000.0))
+    _apply_book_update(
+        sim, ts=10, seq=1,
+        bids=[(101.0, 1000.0, 10), (100.0, 0.0, 0)],
+        asks=[(101.1, 1000.0, 10), (100.1, 0.0, 0)],
+    )
+    strat.on_event(10, sim)
+    sim.step_to(10)
+
+    assert len(sim.taker_fills) == 1
+    assert sim.taker_fills[0].side == "buy"
+    assert strat.trend_position > 0
+    assert [o for o in sim.orders.values() if o.is_alive] == []
+
+
+def test_trend_downtrend_defensively_sells_against_long_inventory():
+    sim = _make_deep_trend_sim()
+    sim.inventory = 80.0
+    strat = TrendTakerOverlayStrategy(
+        entry_score=0.2,
+        exit_score=0.1,
+        trend_drift_full_ticks=1.0,
+        min_slice=1.0,
+        entry_interval_ms=0,
+        per_trade_risk_usdt=100_000.0,
+        stop_min_ticks=10.0,
+    )
+    strat.on_event(0, sim)
+    strat.on_trade(TradeEvent(ts=10, side="sell", price=99.0, size=1000.0))
+    _apply_book_update(
+        sim, ts=10, seq=1,
+        bids=[(99.0, 1000.0, 10), (100.0, 0.0, 0)],
+        asks=[(99.1, 1000.0, 10), (100.1, 0.0, 0)],
+    )
+    strat.on_event(10, sim)
+    sim.step_to(10)
+    assert len(sim.taker_fills) == 1
+    assert sim.taker_fills[0].side == "sell"
+    assert sim.inventory < 80.0
+    assert strat.trend_position == pytest.approx(0.0)
+
+    sim.current_ts = 100
+    strat.on_event(100, sim)
+    sim.step_to(100)
+    assert [o for o in sim.orders.values() if o.is_alive] == []
+
+
+def test_trend_exit_on_score_fall_flattens_position():
+    sim = _make_deep_trend_sim()
+    strat = TrendTakerOverlayStrategy(
+        exit_score=0.25,
+        exit_interval_ms=0,
+        stop_min_ticks=10_000.0,
+        trail_min_ticks=10_000.0,
+    )
+    strat._trend_position = 20.0
+    strat._entry_ts = 0
+    strat._entry_price = 100.05
+    strat._best_price = 100.05
+    strat.on_event(1_000, sim)
+    sim.step_to(1_000)
+    assert strat.trend_position == pytest.approx(0.0)
+    assert sim.taker_fills[-1].side == "sell"
+
+
+def test_trend_stop_exit_sets_cooldown():
+    sim = _make_deep_trend_sim()
+    strat = TrendTakerOverlayStrategy(
+        exit_interval_ms=0,
+        stop_min_ticks=1.0,
+        trail_min_ticks=10_000.0,
+        cooldown_ms=60_000,
+    )
+    strat._trend_position = 20.0
+    strat._entry_ts = 0
+    strat._entry_price = 100.5
+    strat._best_price = 100.5
+    _apply_book_update(
+        sim, ts=1_000, seq=1,
+        bids=[(99.0, 1000.0, 10), (100.0, 0.0, 0)],
+        asks=[(99.1, 1000.0, 10), (100.1, 0.0, 0)],
+    )
+    strat.on_event(1_000, sim)
+    sim.step_to(1_000)
+    assert sim.taker_fills[-1].side == "sell"
+    assert strat._cooldown_until == 61_000
+
+
+def test_trend_daily_stop_flattens_real_inventory_not_just_trend_position():
+    sim = _make_deep_trend_sim()
+    sim.inventory = 120.0
+    sim.cash = -200.0
+    strat = TrendTakerOverlayStrategy(
+        daily_stop_usdt=50.0,
+        exit_interval_ms=0,
+        min_slice=1.0,
+    )
+
+    sim.current_ts = 0
+    strat.on_event(0, sim)
+    sim.step_to(0)
+    assert strat.trend_position == pytest.approx(0.0)
+    assert sim.taker_fills[-1].side == "sell"
+    assert sim.taker_fills[-1].size == pytest.approx(100.0)
+    assert sim.inventory == pytest.approx(20.0)
+
+    sim.current_ts = 1
+    strat.on_event(1, sim)
+    sim.step_to(1)
+    assert sim.taker_fills[-1].side == "sell"
+    assert sim.taker_fills[-1].size == pytest.approx(20.0)
+    assert sim.inventory == pytest.approx(0.0)
+    assert strat.trend_position == pytest.approx(0.0)
+
+
+def test_trend_rejects_bad_params():
+    with pytest.raises(ValueError):
+        TrendTakerOverlayStrategy(signal_window_ms=0)
+    with pytest.raises(ValueError):
+        TrendTakerOverlayStrategy(flow_halflife_ms=0)
+    with pytest.raises(ValueError):
+        TrendTakerOverlayStrategy(entry_score=0.2, exit_score=0.3)
+    with pytest.raises(ValueError):
+        TrendTakerOverlayStrategy(maker_off_score=0.1, maker_resume_score=0.1)
+    with pytest.raises(ValueError):
+        TrendTakerOverlayStrategy(maker_guard_favorable_cap=0)
+    with pytest.raises(ValueError):
+        TrendTakerOverlayStrategy(max_taker_pos=0)
+    with pytest.raises(ValueError):
+        TrendTakerOverlayStrategy(per_trade_risk_usdt=0)
+    with pytest.raises(ValueError):
+        TrendTakerOverlayStrategy(taker_fee_bps=-1)

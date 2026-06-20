@@ -6,7 +6,7 @@ import polars as pl
 import pytest
 
 from btc_mm import metrics
-from btc_mm.simulator import Fill
+from btc_mm.simulator import Fill, TakerFill
 
 
 # ---------- pnl_to_frame / returns ----------
@@ -88,6 +88,28 @@ def _fill(order_id=1, ts=0, side="bid", price=100.0, size=10.0, rebate=0.005) ->
     return Fill(order_id=order_id, ts=ts, side=side, price=price, size=size, rebate=rebate)
 
 
+def _taker_fill(
+    order_id=1,
+    ts=0,
+    side="buy",
+    price=100.0,
+    size=10.0,
+    fee=0.2,
+    requested_size=10.0,
+    fully_filled=True,
+) -> TakerFill:
+    return TakerFill(
+        order_id=order_id,
+        ts=ts,
+        side=side,
+        price=price,
+        size=size,
+        fee=fee,
+        requested_size=requested_size,
+        fully_filled=fully_filled,
+    )
+
+
 def test_turnover_summary():
     fills = [
         _fill(side="bid", price=100.0, size=10.0),   # notional = 100*10*0.01 = 10 USDT
@@ -109,6 +131,25 @@ def test_fill_summary_counts_and_rebate():
     assert s["n_bid_fills"] == 1
     assert s["n_ask_fills"] == 2
     assert s["rebate_usdt"] == pytest.approx(1.5)
+
+
+def test_taker_summary_counts_fee_notional_and_partials():
+    fills = [
+        _taker_fill(order_id=1, side="buy", price=100.0, size=10.0, fee=0.2),
+        _taker_fill(order_id=2, side="sell", price=101.0, size=5.0, fee=0.1),
+        _taker_fill(
+            order_id=3, side="buy", price=102.0, size=2.0, fee=0.05,
+            requested_size=5.0, fully_filled=False,
+        ),
+    ]
+    s = metrics.taker_summary(fills, contract_size=0.01)
+    expected_notional = (100.0 * 10.0 + 101.0 * 5.0 + 102.0 * 2.0) * 0.01
+    assert s["n_taker_fills"] == 3
+    assert s["n_taker_buys"] == 2
+    assert s["n_taker_sells"] == 1
+    assert s["fee_usdt"] == pytest.approx(0.35)
+    assert s["notional_usdt"] == pytest.approx(expected_notional)
+    assert s["partial_fill_count"] == 1
 
 
 def test_inventory_summary():
@@ -189,6 +230,9 @@ def test_compute_report_end_to_end_shape():
         ],
         "pnl_snapshot_ms": 60_000,
         "final_mid": 100.0,
+        "taker_fills": [
+            _taker_fill(order_id=3, side="buy", ts=90_000, price=100.5, size=2.0, fee=0.01),
+        ],
     }
     r = metrics.compute_report(summary, capital_usdt=1_000.0, contract_size=0.01, bbo_path=None)
     assert r.total_pnl_usdt == pytest.approx(3.0)
@@ -196,6 +240,8 @@ def test_compute_report_end_to_end_shape():
     assert r.fills["n_fills"] == 2
     assert r.fills["n_bid_fills"] == 1
     assert r.inventory["peak_abs_inv"] == 10.0
+    assert r.taker["n_taker_fills"] == 1
+    assert r.taker["fee_usdt"] == pytest.approx(0.01)
     assert r.max_dd_usdt == pytest.approx(2.0)  # 5 → 3
     # pretty-print should not crash
     assert isinstance(r.pretty(), str)

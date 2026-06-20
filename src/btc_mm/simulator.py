@@ -60,6 +60,18 @@ class Fill:
 
 
 @dataclass(slots=True)
+class TakerFill:
+    order_id: int
+    ts: float
+    side: str
+    price: float
+    size: float
+    fee: float
+    requested_size: float
+    fully_filled: bool
+
+
+@dataclass(slots=True)
 class TradeEvent:
     ts: int
     side: str          # taker side: "buy" or "sell"
@@ -76,6 +88,7 @@ class MakerSimulator:
         latency_ms: float | None = None,        # 便利参数：若给定，作为总 logic 延迟，md 和 network_up 都设为 0
         fee_rate_bps: float = -0.5,
         contract_size: float = 0.01,
+        tick_size: float = 0.1,
     ) -> None:
         if latency_ms is not None:
             # Back-compat / single-knob sweeps.
@@ -94,6 +107,7 @@ class MakerSimulator:
 
         self.fee_rate = fee_rate_bps / 10_000.0
         self.contract_size = contract_size
+        self.tick_size = float(tick_size)
 
         self.book = OrderBook()
         # `orders`  : every order ever placed (kept for post-hoc inspection)
@@ -102,6 +116,7 @@ class MakerSimulator:
         self.orders: dict[int, MakerOrder] = {}
         self._alive_orders: dict[int, MakerOrder] = {}
         self.fills: list[Fill] = []
+        self.taker_fills: list[TakerFill] = []
         self.inventory: float = 0.0
         self.cash: float = 0.0
 
@@ -140,6 +155,45 @@ class MakerSimulator:
             (effective_ts, self._pending_seq, "cancel", (order_id,)),
         )
 
+    def take(
+        self,
+        side: str,
+        size: float,
+        taker_fee_bps: float = 2.0,
+        max_slippage_ticks: float | None = None,
+    ) -> int:
+        """Schedule a taker order against the visible L2 book.
+
+        `side="buy"` lifts asks; `side="sell"` hits bids. The action is
+        delayed by the same total latency as maker place/cancel. On execution
+        it records one VWAP `TakerFill` and updates cash/inventory, but does
+        not mutate the historical orderbook replay.
+        """
+        if side not in ("buy", "sell"):
+            raise ValueError(f"side must be 'buy' or 'sell', got {side!r}")
+        if size <= 0:
+            raise ValueError(f"size must be > 0, got {size}")
+        if taker_fee_bps < 0:
+            raise ValueError(f"taker_fee_bps must be >= 0, got {taker_fee_bps}")
+        if max_slippage_ticks is not None and max_slippage_ticks < 0:
+            raise ValueError(
+                f"max_slippage_ticks must be >= 0, got {max_slippage_ticks}"
+            )
+        order_id = self._next_order_id
+        self._next_order_id += 1
+        effective_ts = self.current_ts + self.latency_ms
+        self._pending_seq += 1
+        heappush(
+            self._pending,
+            (
+                effective_ts,
+                self._pending_seq,
+                "take",
+                (order_id, side, size, taker_fee_bps, max_slippage_ticks),
+            ),
+        )
+        return order_id
+
     # ------------- backtest-loop API -------------
 
     def step_to(self, ts: int) -> None:
@@ -148,8 +202,12 @@ class MakerSimulator:
             effective_ts, _, kind, payload = heappop(self._pending)
             if kind == "place":
                 self._do_place(effective_ts, *payload)
-            else:
+            elif kind == "cancel":
                 self._do_cancel(*payload)
+            elif kind == "take":
+                self._do_take(effective_ts, *payload)
+            else:
+                raise ValueError(f"unknown pending action kind {kind!r}")
 
     def on_book_event(self, event: BookEvent) -> None:
         self.book.apply(event)
@@ -229,6 +287,72 @@ class MakerSimulator:
         if o is not None and o.is_alive:
             o.is_alive = False
             self._alive_orders.pop(order_id, None)
+
+    def _do_take(
+        self,
+        effective_ts: float,
+        order_id: int,
+        side: str,
+        requested_size: float,
+        taker_fee_bps: float,
+        max_slippage_ticks: float | None,
+    ) -> None:
+        if side == "buy":
+            levels = self.book.top(len(self.book.asks), "ask")
+            best = self.book.best_ask
+            worst_px = (
+                None if best is None or max_slippage_ticks is None
+                else best + max_slippage_ticks * self.tick_size
+            )
+        else:
+            levels = self.book.top(len(self.book.bids), "bid")
+            best = self.book.best_bid
+            worst_px = (
+                None if best is None or max_slippage_ticks is None
+                else best - max_slippage_ticks * self.tick_size
+            )
+
+        remaining = requested_size
+        filled = 0.0
+        notional = 0.0
+        for price, level_size, _ in levels:
+            if worst_px is not None:
+                if side == "buy" and price > worst_px:
+                    break
+                if side == "sell" and price < worst_px:
+                    break
+            if remaining <= 0:
+                break
+            take_size = min(remaining, level_size)
+            if take_size <= 0:
+                continue
+            filled += take_size
+            notional += price * take_size * self.contract_size
+            remaining -= take_size
+
+        if filled <= 0:
+            return
+
+        fee = notional * (taker_fee_bps / 10_000.0)
+        avg_price = notional / (filled * self.contract_size)
+        if side == "buy":
+            self.inventory += filled
+            self.cash -= notional + fee
+        else:
+            self.inventory -= filled
+            self.cash += notional - fee
+        self.taker_fills.append(
+            TakerFill(
+                order_id=order_id,
+                ts=effective_ts,
+                side=side,
+                price=avg_price,
+                size=filled,
+                fee=fee,
+                requested_size=requested_size,
+                fully_filled=filled >= requested_size - 1e-9,
+            )
+        )
 
     def _record_fill(self, order: MakerOrder, fill_size: float, ts: int) -> None:
         notional = order.price * fill_size * self.contract_size
