@@ -815,3 +815,766 @@ class MultiLevelSkewStrategy(Strategy):
         if placed_any:
             self._last_requote_ts = ts
             self._last_fair = center
+
+
+class LayeredQuoteStrategy(Strategy):
+    """Phase 6 candidate: layered passive quoting with continuous size taper.
+
+    Designed (2026-05-03) after the §20.13 full-month inventory blow-up showed
+    that a single-level symmetric quoter (MidPrice s=20) has no inventory
+    defense. Instead of moving prices (skew), this strategy controls inventory
+    purely through SIZE per level — prices stay anchored at BBO ± k·tick.
+
+    Why this is different from MultiLevelSkewStrategy:
+      * No skew: r = mid always. No risk of self-inflicted adverse selection
+        from raising the bid into informed sellers (Phase 5 family failure).
+      * Continuous size function f(q): no discrete state machine, no
+        threshold whipsaw, no hysteresis logic needed.
+      * "Front-cancels-first" semantic: deeper levels keep their queue
+        priority while the most aggressive level decays to zero first.
+
+    Per-level size formula (bid side, q > 0; ask side mirrors with q < 0):
+
+        q_start_i = i * q_step                       # level i starts decaying here
+        excess    = max(0, |signed_q| - q_start_i)
+        decay_i   = clip(1 - excess / q_width, 0, 1)
+        size_i    = base_sizes[i] * decay_i
+
+    With base=[20]*5, q_step=q_width=50:
+
+        |q|=0    bids = [20, 20, 20, 20, 20]   total 100
+        |q|=50   bids = [ 0, 20, 20, 20, 20]   total  80
+        |q|=100  bids = [ 0,  0, 20, 20, 20]   total  60
+        |q|=150  bids = [ 0,  0,  0, 20, 20]   total  40
+        |q|=200  bids = [ 0,  0,  0,  0, 20]   total  20
+        |q|=250  bids = [ 0,  0,  0,  0,  0]   total   0
+
+    Natural cap: the taper formula already drives all bid sizes to 0 at
+    q = n_levels * q_step (= 250 with defaults), so no hard kill parameter
+    is needed. The accumulating side shuts itself off continuously.
+
+    Retreat + amplification (opt-in via max_retreat_ticks / max_front_amp):
+      On top of the size taper, the strategy tracks a per-side EWMA fill
+      rate. When one side is filling heavily (trend onset), that side's
+      quote positions step back from BBO (retreat), while the opposite side's
+      L0 quote size amplifies (faster passive unwind). Both effects are driven
+      by the same combined signal:
+
+          signal = max(q_ratio, fill_pressure)
+
+      where q_ratio = |q| / (n_levels * q_step) and fill_pressure is derived
+      from the EWMA bid/ask fill imbalance. Using max() means fill rate acts
+      as a *leading indicator* that pre-empts the size taper: retreat begins
+      as soon as the fill rate skews, not only after inventory builds up.
+
+    Tunable knobs (priority for sweep):
+      - n_levels             : 3 / 5 / 7
+      - base_size            : 15 / 20 / 25 (uniform across levels)
+      - q_step / q_width     : 30 / 50 / 80 (controls taper rate; natural
+                               cap = n_levels * q_step)
+      - max_retreat_ticks    : 0 (off) / 3 / 5 / 10
+      - max_front_amp        : 1.0 (off) / 2.0 / 3.0
+      - fill_halflife_ms     : 1000 / 2000 / 5000
+    """
+
+    def __init__(
+        self,
+        n_levels: int = 5,
+        base_size: float = 20.0,
+        base_sizes: list[float] | None = None,    # optional per-level override
+        level_spacing_ticks: float = 1.0,
+        # Inventory-driven size taper
+        q_step: float = 50.0,
+        q_width: float = 50.0,
+        # Fill-rate EWMA + retreat / amplification (set to 0/1.0 to disable)
+        fill_halflife_ms: int = 2000,
+        max_retreat_ticks: float = 0.0,
+        max_front_amp: float = 1.0,
+        # Requote gating
+        requote_ms: int = 100,
+        # Spread anomaly filter
+        spread_filter_ticks: int = 10,
+        # Tick
+        tick_size: float = 0.1,
+    ) -> None:
+        if n_levels < 1:
+            raise ValueError(f"n_levels must be >= 1, got {n_levels}")
+        if base_size <= 0:
+            raise ValueError(f"base_size must be > 0, got {base_size}")
+        if base_sizes is not None:
+            if len(base_sizes) != n_levels:
+                raise ValueError(
+                    f"base_sizes length {len(base_sizes)} != n_levels {n_levels}"
+                )
+            if any(s < 0 for s in base_sizes):
+                raise ValueError(f"base_sizes must all be >= 0, got {base_sizes}")
+        if level_spacing_ticks <= 0:
+            raise ValueError(
+                f"level_spacing_ticks must be > 0, got {level_spacing_ticks}"
+            )
+        if q_step <= 0:
+            raise ValueError(f"q_step must be > 0, got {q_step}")
+        if q_width <= 0:
+            raise ValueError(f"q_width must be > 0, got {q_width}")
+        if fill_halflife_ms <= 0:
+            raise ValueError(f"fill_halflife_ms must be > 0, got {fill_halflife_ms}")
+        if max_retreat_ticks < 0:
+            raise ValueError(f"max_retreat_ticks must be >= 0, got {max_retreat_ticks}")
+        if max_front_amp < 1.0:
+            raise ValueError(f"max_front_amp must be >= 1.0, got {max_front_amp}")
+        if requote_ms < 0:
+            raise ValueError(f"requote_ms must be >= 0, got {requote_ms}")
+        if spread_filter_ticks < 1:
+            raise ValueError(
+                f"spread_filter_ticks must be >= 1, got {spread_filter_ticks}"
+            )
+        if tick_size <= 0:
+            raise ValueError(f"tick_size must be > 0, got {tick_size}")
+
+        self.n_levels = n_levels
+        self.base_sizes: list[float] = (
+            list(base_sizes) if base_sizes is not None else [base_size] * n_levels
+        )
+        self.level_spacing = level_spacing_ticks * tick_size
+        self.q_step = q_step
+        self.q_width = q_width
+        self.fill_halflife_ms = fill_halflife_ms
+        self.max_retreat_ticks = max_retreat_ticks
+        self.max_front_amp = max_front_amp
+        self.requote_ms = requote_ms
+        self.spread_filter = spread_filter_ticks * tick_size
+        self.tick = tick_size
+
+        self._bid_order_ids: list[int] = []
+        self._ask_order_ids: list[int] = []
+        self._last_requote_ts: int = -1_000_000_000
+
+        # Fill-rate EWMA state
+        self._bid_fill_ewma: float = 0.0
+        self._ask_fill_ewma: float = 0.0
+        self._prev_inv: float = 0.0
+        self._prev_ts: int = -1
+
+    def _update_fill_rate(self, ts: int, inv: float) -> None:
+        """Update per-side EWMA fill rate from inventory change since last call.
+
+        Called every on_event tick (before requote gate) so the fill rate
+        stays current even when requote is skipped.
+        """
+        if self._prev_ts < 0:
+            self._prev_inv = inv
+            self._prev_ts = ts
+            return
+        dt_ms = ts - self._prev_ts
+        if dt_ms <= 0:
+            self._prev_inv = inv
+            return
+        alpha = 1.0 - math.exp(-dt_ms * math.log(2.0) / self.fill_halflife_ms)
+        delta = inv - self._prev_inv
+        if delta > 0.0:            # net bid fills this tick
+            self._bid_fill_ewma = alpha * delta + (1.0 - alpha) * self._bid_fill_ewma
+            self._ask_fill_ewma = (1.0 - alpha) * self._ask_fill_ewma
+        elif delta < 0.0:          # net ask fills this tick
+            self._ask_fill_ewma = alpha * abs(delta) + (1.0 - alpha) * self._ask_fill_ewma
+            self._bid_fill_ewma = (1.0 - alpha) * self._bid_fill_ewma
+        else:                      # no fills — pure time decay
+            self._bid_fill_ewma *= (1.0 - alpha)
+            self._ask_fill_ewma *= (1.0 - alpha)
+        self._prev_inv = inv
+        self._prev_ts = ts
+
+    def _retreat_amp_signal(self, inv: float) -> tuple[float, float, float, float]:
+        """Return (bid_retreat_ticks, bid_front_damp, ask_retreat_ticks, ask_front_damp).
+
+        Each combined signal = max(q_ratio, fill_pressure) in [0, 1]:
+          - q_ratio      : |inv| / (n_levels * q_step) — lagging inventory level
+          - fill_pressure: fill-rate imbalance toward this side — leading indicator
+
+        Bid-signal high (accumulating long):
+          bid_retreat_ticks > 0  → bids step back from BBO (fewer new fills)
+          bid_front_damp    < 1  → bid L0 shrinks (reduce accumulation rate, not extra unwind)
+        Symmetric for ask-signal (accumulating short).
+
+        The damp factor is the *reciprocal* of the old amp: 1 / (1 + (amp-1)*signal).
+        This reduces fills on the accumulation side rather than adding fills on the
+        unwind side, avoiding the adverse-selection amplification seen with the old design.
+        """
+        q_natural = float(self.n_levels * self.q_step)
+        total = self._bid_fill_ewma + self._ask_fill_ewma
+
+        if total > 1e-9:
+            bid_pressure_raw = self._bid_fill_ewma / total   # 0..1
+            ask_pressure_raw = self._ask_fill_ewma / total
+        else:
+            bid_pressure_raw = ask_pressure_raw = 0.5
+
+        # Neutral = 0.5; saturates at 0.5+0.3=0.8 (bid:ask ≥ 8:2)
+        _NEUTRAL = 0.5
+        _SAT     = 0.3
+        fill_bid = min(1.0, max(0.0, (bid_pressure_raw - _NEUTRAL) / _SAT))
+        fill_ask = min(1.0, max(0.0, (ask_pressure_raw - _NEUTRAL) / _SAT))
+
+        q_bid = min(1.0, max(0.0,  inv / q_natural))
+        q_ask = min(1.0, max(0.0, -inv / q_natural))
+
+        bid_signal = max(q_bid, fill_bid)
+        ask_signal = max(q_ask, fill_ask)
+
+        bid_retreat    = self.max_retreat_ticks * bid_signal
+        ask_retreat    = self.max_retreat_ticks * ask_signal
+        # Damp accumulation side L0: reciprocal of old amp (value ∈ [1/max_front_amp, 1.0])
+        bid_front_damp = 1.0 / (1.0 + (self.max_front_amp - 1.0) * bid_signal)  # when long: bid L0 shrinks
+        ask_front_damp = 1.0 / (1.0 + (self.max_front_amp - 1.0) * ask_signal)  # when short: ask L0 shrinks
+
+        return bid_retreat, bid_front_damp, ask_retreat, ask_front_damp
+
+    def _level_sizes(self, inv: float, side: str) -> list[float]:
+        """Per-level size after inventory taper.
+
+        For bid side: positive inv (long) decays sizes (don't accumulate more long).
+        For ask side: negative inv (short) decays sizes (don't accumulate more short).
+
+        Natural cap: all sizes reach 0 when signed_q = n_levels * q_step.
+        No explicit hard kill needed — the taper handles it continuously.
+        """
+        signed_q = inv if side == "bid" else -inv
+        if signed_q <= 0.0:
+            return list(self.base_sizes)
+        sizes: list[float] = []
+        for i in range(self.n_levels):
+            q_start_i = i * self.q_step
+            excess = max(0.0, signed_q - q_start_i)
+            decay = max(0.0, 1.0 - excess / self.q_width)
+            sizes.append(self.base_sizes[i] * decay)
+        return sizes
+
+    def _cancel_all(self, sim: MakerSimulator) -> None:
+        for oid in self._bid_order_ids:
+            sim.cancel(oid)
+        for oid in self._ask_order_ids:
+            sim.cancel(oid)
+        self._bid_order_ids.clear()
+        self._ask_order_ids.clear()
+
+    def on_event(self, ts: int, sim: MakerSimulator) -> None:
+        bb, ba = sim.book.best_bid, sim.book.best_ask
+        if bb is None or ba is None:
+            return
+
+        inv = sim.inventory
+
+        # Update fill-rate EWMA every tick (before requote gate so it stays fresh)
+        self._update_fill_rate(ts, inv)
+
+        # Spread anomaly: pull all quotes, wait for normalization
+        spread = ba - bb
+        if spread > self.spread_filter:
+            self._cancel_all(sim)
+            return
+
+        # Requote gating to preserve queue priority on quiet ticks
+        if ts - self._last_requote_ts < self.requote_ms:
+            return
+
+        bid_sizes = self._level_sizes(inv, "bid")
+        ask_sizes = self._level_sizes(inv, "ask")
+
+        # Retreat / damp from fill-rate + inventory signal
+        bid_retreat, bid_l0_damp, ask_retreat, ask_l0_damp = self._retreat_amp_signal(inv)
+
+        # Re-evaluate from scratch
+        self._cancel_all(sim)
+
+        placed_any = False
+        for i in range(self.n_levels):
+            # Bid level i: BBO - i * spacing - retreat (stepped back when long)
+            bid_raw = bb - i * self.level_spacing - bid_retreat * self.tick
+            bid_px = math.floor(bid_raw / self.tick + 1e-9) * self.tick
+            bid_sz = bid_sizes[i] * (bid_l0_damp if i == 0 else 1.0)  # L0 shrinks when long
+            if bid_sz > 0 and bid_px < ba:
+                oid = sim.place("bid", bid_px, bid_sz)
+                self._bid_order_ids.append(oid)
+                placed_any = True
+
+            # Ask level i: BBO + i * spacing + retreat (stepped back when short)
+            ask_raw = ba + i * self.level_spacing + ask_retreat * self.tick
+            ask_px = math.ceil(ask_raw / self.tick - 1e-9) * self.tick
+            ask_sz = ask_sizes[i] * (ask_l0_damp if i == 0 else 1.0)  # L0 shrinks when short
+            if ask_sz > 0 and ask_px > bb:
+                oid = sim.place("ask", ask_px, ask_sz)
+                self._ask_order_ids.append(oid)
+                placed_any = True
+
+        if placed_any:
+            self._last_requote_ts = ts
+
+
+class TrendTakerOverlayStrategy(Strategy):
+    """Hybrid maker/taker v0: capped maker in range, small taker in trends.
+
+    The strategy deliberately keeps the v0 thesis narrow:
+      - no OFI;
+      - no maker quoting while a taker trend position is active;
+      - taker size is bounded by signal, risk budget, top-book liquidity,
+        position cap, and remaining daily loss budget.
+    """
+
+    def __init__(
+        self,
+        *,
+        # Capped maker baseline used in RANGE mode.
+        maker_base_size: float = 20.0,
+        maker_cap_soft: float = 900.0,
+        maker_cap_hard: float = 975.0,
+        maker_requote_ms: int = 100,
+        # Trend signal.
+        signal_window_ms: int = 60_000,
+        flow_halflife_ms: int = 30_000,
+        entry_score: float = 0.65,
+        exit_score: float = 0.25,
+        flip_exit_score: float = -0.35,
+        maker_off_score: float = 0.35,
+        maker_resume_score: float = 0.21,
+        maker_guard_favorable_cap: float = 975.0,
+        trend_drift_full_ticks: float = 800.0,
+        trend_efficiency_full: float = 0.35,
+        price_weight: float = 0.6,
+        flow_weight: float = 0.4,
+        # Taker sizing/risk.
+        max_taker_pos: float = 600.0,
+        per_trade_risk_usdt: float = 1000.0,
+        taker_fee_bps: float = 2.0,
+        min_slice: float = 5.0,
+        entry_interval_ms: int = 500,
+        exit_interval_ms: int = 250,
+        # Stops.
+        stop_min_ticks: float = 800.0,
+        stop_vol_mult: float = 2.5,
+        trail_min_ticks: float = 1000.0,
+        trail_vol_mult: float = 3.0,
+        max_hold_ms: int = 300_000,
+        daily_stop_usdt: float = 20_000.0,
+        cooldown_ms: int = 60_000,
+        tick_size: float = 0.1,
+    ) -> None:
+        if signal_window_ms <= 0:
+            raise ValueError(f"signal_window_ms must be > 0, got {signal_window_ms}")
+        if flow_halflife_ms <= 0:
+            raise ValueError(f"flow_halflife_ms must be > 0, got {flow_halflife_ms}")
+        if not (0.0 < exit_score < entry_score < 1.0):
+            raise ValueError("scores must satisfy 0 < exit_score < entry_score < 1")
+        if flip_exit_score >= 0:
+            raise ValueError(f"flip_exit_score must be < 0, got {flip_exit_score}")
+        if not (0.0 <= maker_resume_score < maker_off_score < 1.0):
+            raise ValueError(
+                "maker guard scores must satisfy "
+                "0 <= maker_resume_score < maker_off_score < 1"
+            )
+        if maker_guard_favorable_cap <= 0:
+            raise ValueError(
+                "maker_guard_favorable_cap must be > 0, "
+                f"got {maker_guard_favorable_cap}"
+            )
+        if trend_drift_full_ticks <= 0 or trend_efficiency_full <= 0:
+            raise ValueError("trend full-scale thresholds must be > 0")
+        if price_weight < 0 or flow_weight < 0 or price_weight + flow_weight <= 0:
+            raise ValueError("price_weight/flow_weight must be non-negative with positive sum")
+        if max_taker_pos <= 0:
+            raise ValueError(f"max_taker_pos must be > 0, got {max_taker_pos}")
+        if per_trade_risk_usdt <= 0:
+            raise ValueError(f"per_trade_risk_usdt must be > 0, got {per_trade_risk_usdt}")
+        if taker_fee_bps < 0:
+            raise ValueError(f"taker_fee_bps must be >= 0, got {taker_fee_bps}")
+        if min_slice <= 0:
+            raise ValueError(f"min_slice must be > 0, got {min_slice}")
+        if entry_interval_ms < 0 or exit_interval_ms < 0:
+            raise ValueError("entry_interval_ms and exit_interval_ms must be >= 0")
+        if stop_min_ticks <= 0 or trail_min_ticks <= 0:
+            raise ValueError("stop_min_ticks and trail_min_ticks must be > 0")
+        if stop_vol_mult < 0 or trail_vol_mult < 0:
+            raise ValueError("stop/trail vol multipliers must be >= 0")
+        if max_hold_ms <= 0:
+            raise ValueError(f"max_hold_ms must be > 0, got {max_hold_ms}")
+        if daily_stop_usdt <= 0:
+            raise ValueError(f"daily_stop_usdt must be > 0, got {daily_stop_usdt}")
+        if cooldown_ms < 0:
+            raise ValueError(f"cooldown_ms must be >= 0, got {cooldown_ms}")
+        if tick_size <= 0:
+            raise ValueError(f"tick_size must be > 0, got {tick_size}")
+
+        weight_sum = price_weight + flow_weight
+        self.price_weight = price_weight / weight_sum
+        self.flow_weight = flow_weight / weight_sum
+        self.signal_window_ms = int(signal_window_ms)
+        self.flow_halflife_ms = float(flow_halflife_ms)
+        self.entry_score = float(entry_score)
+        self.exit_score = float(exit_score)
+        self.flip_exit_score = float(flip_exit_score)
+        self.maker_off_score = float(maker_off_score)
+        self.maker_resume_score = float(maker_resume_score)
+        self.maker_guard_favorable_cap = float(maker_guard_favorable_cap)
+        self.trend_drift_full_ticks = float(trend_drift_full_ticks)
+        self.trend_efficiency_full = float(trend_efficiency_full)
+
+        self.max_taker_pos = float(max_taker_pos)
+        self.per_trade_risk_usdt = float(per_trade_risk_usdt)
+        self.taker_fee_bps = float(taker_fee_bps)
+        self.min_slice = float(min_slice)
+        self.entry_interval_ms = int(entry_interval_ms)
+        self.exit_interval_ms = int(exit_interval_ms)
+
+        self.stop_min_ticks = float(stop_min_ticks)
+        self.stop_vol_mult = float(stop_vol_mult)
+        self.trail_min_ticks = float(trail_min_ticks)
+        self.trail_vol_mult = float(trail_vol_mult)
+        self.max_hold_ms = int(max_hold_ms)
+        self.daily_stop_usdt = float(daily_stop_usdt)
+        self.cooldown_ms = int(cooldown_ms)
+        self.tick = float(tick_size)
+
+        self._maker = MultiLevelSkewStrategy(
+            base_size=maker_base_size,
+            skew_coef_ticks=0.0,
+            enable_ofi=False,
+            n_levels=1,
+            inside_threshold_ticks=999,
+            requote_ms=maker_requote_ms,
+            fair_move_threshold_ticks=0.0,
+            max_pos_soft_contracts=maker_cap_soft,
+            max_pos_hard_contracts=maker_cap_hard,
+            spread_filter_ticks=100,
+            max_skew_ticks=50.0,
+            enable_sigma_adaptive=False,
+            enable_toxicity=False,
+            enable_daily_stop=False,
+            tick_size=tick_size,
+        )
+
+        self._mid_points: deque[tuple[int, float]] = deque()
+        self._path_ticks = 0.0
+        self._flow_signed = 0.0
+        self._flow_abs = 0.0
+        self._flow_last_ts = -1
+
+        self._trend_position = 0.0
+        self._entry_ts: int | None = None
+        self._entry_price: float | None = None
+        self._best_price: float | None = None
+        self._last_entry_ts = -1_000_000_000
+        self._last_exit_ts = -1_000_000_000
+        self._last_flatten_ts = -1_000_000_000
+        self._block_maker_until = -1.0
+        self._guarded_maker_side: str | None = None
+        self._cooldown_until = -1
+        self._halted = False
+
+    @property
+    def trend_position(self) -> float:
+        return self._trend_position
+
+    def on_trade(self, trade: TradeEvent) -> None:
+        self._update_flow(trade.ts, trade.side, trade.size)
+
+    def _cancel_maker(self, sim: MakerSimulator) -> None:
+        self._maker._cancel_all(sim)
+        self._force_maker_refresh()
+        self._guarded_maker_side = None
+
+    def _cancel_maker_side(self, sim: MakerSimulator, side: str) -> None:
+        if side == "bid":
+            order_ids = self._maker._bid_order_ids
+        elif side == "ask":
+            order_ids = self._maker._ask_order_ids
+        else:
+            raise ValueError(f"side must be 'bid' or 'ask', got {side!r}")
+        for oid in order_ids:
+            sim.cancel(oid)
+        order_ids.clear()
+
+    def _force_maker_refresh(self) -> None:
+        self._maker._last_fair = None
+        self._maker._last_requote_ts = -1_000_000_000
+
+    def _maker_guard_side(self, score: float) -> str | None:
+        if score == 0.0:
+            return None
+        side = "ask" if score > 0 else "bid"
+        abs_score = abs(score)
+        if abs_score >= self.maker_off_score:
+            return side
+        if self._guarded_maker_side == side and abs_score >= self.maker_resume_score:
+            return side
+        return None
+
+    def _favorable_maker_side(self, score: float) -> str:
+        return "bid" if score > 0 else "ask"
+
+    def _update_flow(self, ts: int, side: str, size: float) -> None:
+        if self._flow_last_ts >= 0:
+            dt_ms = ts - self._flow_last_ts
+            if dt_ms > 0:
+                decay = math.exp(-dt_ms * math.log(2.0) / self.flow_halflife_ms)
+                self._flow_signed *= decay
+                self._flow_abs *= decay
+        signed = size if side == "buy" else -size
+        self._flow_signed += signed
+        self._flow_abs += size
+        self._flow_last_ts = ts
+
+    def _flow_score(self) -> float:
+        if self._flow_abs < 1e-9:
+            return 0.0
+        return max(-1.0, min(1.0, self._flow_signed / self._flow_abs))
+
+    def _update_mid_history(self, ts: int, mid: float) -> None:
+        if not self._mid_points:
+            self._mid_points.append((ts, mid))
+        else:
+            prev_mid = self._mid_points[-1][1]
+            if mid == prev_mid:
+                self._mid_points[-1] = (ts, mid)
+            else:
+                self._path_ticks += abs(mid - prev_mid) / self.tick
+                self._mid_points.append((ts, mid))
+        cutoff = ts - self.signal_window_ms
+        while len(self._mid_points) > 1 and self._mid_points[0][0] < cutoff:
+            first = self._mid_points[0][1]
+            second = self._mid_points[1][1]
+            self._path_ticks -= abs(second - first) / self.tick
+            self._mid_points.popleft()
+        self._path_ticks = max(0.0, self._path_ticks)
+
+    def _price_score(self) -> float:
+        if len(self._mid_points) < 2 or self._path_ticks <= 0:
+            return 0.0
+        first_mid = self._mid_points[0][1]
+        last_mid = self._mid_points[-1][1]
+        drift_ticks = (last_mid - first_mid) / self.tick
+        if drift_ticks == 0:
+            return 0.0
+        efficiency = abs(drift_ticks) / self._path_ticks
+        sign = 1.0 if drift_ticks > 0 else -1.0
+        drift_term = min(1.0, abs(drift_ticks) / self.trend_drift_full_ticks)
+        eff_term = min(1.0, efficiency / self.trend_efficiency_full)
+        return sign * drift_term * eff_term
+
+    def _regime_score(self) -> float:
+        score = self.price_weight * self._price_score() + self.flow_weight * self._flow_score()
+        return max(-1.0, min(1.0, score))
+
+    def _realized_vol_ticks(self) -> float:
+        if len(self._mid_points) < 3:
+            return 0.0
+        mids = [m for _, m in self._mid_points]
+        moves = [(mids[i] - mids[i - 1]) / self.tick for i in range(1, len(mids))]
+        mean = sum(moves) / len(moves)
+        var = sum((x - mean) ** 2 for x in moves) / len(moves)
+        return math.sqrt(var)
+
+    def _stop_ticks(self) -> float:
+        return max(self.stop_min_ticks, self.stop_vol_mult * self._realized_vol_ticks())
+
+    def _trail_ticks(self) -> float:
+        return max(self.trail_min_ticks, self.trail_vol_mult * self._realized_vol_ticks())
+
+    def _top_depth(self, sim: MakerSimulator, side: str, n: int = 5) -> float:
+        return sum(size for _, size, _ in sim.book.top(n, side))
+
+    def _risk_per_contract(self, mid: float, contract_size: float) -> float:
+        fee_roundtrip = 2.0 * self.taker_fee_bps / 10_000.0 * mid * contract_size
+        return self._stop_ticks() * self.tick * contract_size + fee_roundtrip
+
+    def _entry_slice(self, sim: MakerSimulator, direction: int, target_abs: float, mid: float) -> float:
+        current_abs = max(0.0, direction * self._trend_position)
+        target_gap = max(0.0, target_abs - current_abs)
+        remaining_cap = max(0.0, self.max_taker_pos - abs(self._trend_position))
+        book_side = "ask" if direction > 0 else "bid"
+        top5_depth = self._top_depth(sim, book_side, 5)
+        liquidity_size = min(50.0, 0.05 * top5_depth)
+        risk_per_contract = self._risk_per_contract(mid, sim.contract_size)
+        risk_budget_size = (
+            self.per_trade_risk_usdt / risk_per_contract
+            if risk_per_contract > 0 else self.max_taker_pos
+        )
+        pnl = sim.mark_to_market(mid) or 0.0
+        daily_remaining = max(0.0, self.daily_stop_usdt + pnl)
+        daily_size = (
+            daily_remaining / risk_per_contract
+            if risk_per_contract > 0 else self.max_taker_pos
+        )
+        return max(0.0, min(target_gap, remaining_cap, liquidity_size, risk_budget_size, daily_size))
+
+    def _exit_slice(self, sim: MakerSimulator) -> float:
+        if self._trend_position == 0:
+            return 0.0
+        book_side = "bid" if self._trend_position > 0 else "ask"
+        top5_depth = self._top_depth(sim, book_side, 5)
+        return max(0.0, min(abs(self._trend_position), 100.0, 0.10 * top5_depth))
+
+    def _net_flatten_slice(self, sim: MakerSimulator) -> float:
+        if abs(sim.inventory) < 1e-9:
+            return 0.0
+        book_side = "bid" if sim.inventory > 0 else "ask"
+        top5_depth = self._top_depth(sim, book_side, 5)
+        return max(0.0, min(abs(sim.inventory), 100.0, 0.10 * top5_depth))
+
+    def _send_take(
+        self,
+        ts: int,
+        sim: MakerSimulator,
+        side: str,
+        size: float,
+        mid: float,
+        *,
+        track_position: bool = True,
+    ) -> None:
+        if size <= 0:
+            return
+        before = self._trend_position
+        sim.take(side, size, taker_fee_bps=self.taker_fee_bps)
+        self._block_maker_until = max(self._block_maker_until, ts + sim.latency_ms)
+        if not track_position:
+            return
+        signed = size if side == "buy" else -size
+        self._trend_position += signed
+        if abs(before) < 1e-9 and abs(self._trend_position) > 0:
+            self._entry_ts = ts
+            self._entry_price = mid
+            self._best_price = mid
+        elif self._best_price is not None:
+            if self._trend_position > 0:
+                self._best_price = max(self._best_price, mid)
+            elif self._trend_position < 0:
+                self._best_price = min(self._best_price, mid)
+        if abs(self._trend_position) < 1e-9:
+            self._trend_position = 0.0
+            self._entry_ts = None
+            self._entry_price = None
+            self._best_price = None
+
+    def _send_exit_slice(self, ts: int, sim: MakerSimulator, mid: float, cooldown: bool) -> None:
+        if ts - self._last_exit_ts < self.exit_interval_ms:
+            return
+        size = self._exit_slice(sim)
+        if size <= 0:
+            return
+        side = "sell" if self._trend_position > 0 else "buy"
+        self._send_take(ts, sim, side, size, mid)
+        self._last_exit_ts = ts
+        if cooldown:
+            self._cooldown_until = max(self._cooldown_until, ts + self.cooldown_ms)
+
+    def _send_net_flatten_slice(self, ts: int, sim: MakerSimulator) -> None:
+        if ts - self._last_flatten_ts < self.exit_interval_ms:
+            return
+        size = self._net_flatten_slice(sim)
+        if size <= 0:
+            return
+        side = "sell" if sim.inventory > 0 else "buy"
+        sim.take(side, size, taker_fee_bps=self.taker_fee_bps)
+        self._block_maker_until = max(self._block_maker_until, ts + sim.latency_ms)
+        self._last_flatten_ts = ts
+
+    def _exit_reason(self, ts: int, score: float, mid: float) -> tuple[bool, bool]:
+        if self._trend_position == 0:
+            return False, False
+        direction = 1 if self._trend_position > 0 else -1
+        if self._best_price is None or self._entry_price is None or self._entry_ts is None:
+            return True, False
+        if direction > 0:
+            self._best_price = max(self._best_price, mid)
+            hard_stop = mid <= self._entry_price - self._stop_ticks() * self.tick
+            trail_stop = mid <= self._best_price - self._trail_ticks() * self.tick
+        else:
+            self._best_price = min(self._best_price, mid)
+            hard_stop = mid >= self._entry_price + self._stop_ticks() * self.tick
+            trail_stop = mid >= self._best_price + self._trail_ticks() * self.tick
+        score_exit = direction * score < self.exit_score
+        flip_exit = direction * score <= self.flip_exit_score
+        hold_exit = ts - self._entry_ts >= self.max_hold_ms
+        risk_exit = hard_stop or trail_stop or flip_exit
+        return (score_exit or flip_exit or hold_exit or hard_stop or trail_stop), risk_exit
+
+    def _try_enter(self, ts: int, sim: MakerSimulator, score: float, mid: float) -> bool:
+        if ts < self._cooldown_until or ts - self._last_entry_ts < self.entry_interval_ms:
+            return False
+        if abs(score) < self.entry_score:
+            return False
+        direction = 1 if score > 0 else -1
+        confidence = (abs(score) - self.entry_score) / (1.0 - self.entry_score)
+        signal_target = self.max_taker_pos * confidence * confidence
+        adverse_inventory = max(0.0, -direction * sim.inventory)
+        if adverse_inventory > 0:
+            target_abs = min(adverse_inventory, self.max_taker_pos)
+            track_position = False
+        else:
+            target_abs = signal_target
+            track_position = True
+        size = self._entry_slice(sim, direction, target_abs, mid)
+        if size < self.min_slice:
+            return False
+        self._cancel_maker(sim)
+        side = "buy" if direction > 0 else "sell"
+        self._send_take(ts, sim, side, size, mid, track_position=track_position)
+        self._last_entry_ts = ts
+        return True
+
+    def on_event(self, ts: int, sim: MakerSimulator) -> None:
+        bb, ba = sim.book.best_bid, sim.book.best_ask
+        if bb is None or ba is None:
+            return
+        mid = 0.5 * (bb + ba)
+        self._update_mid_history(ts, mid)
+        score = self._regime_score()
+
+        pnl = sim.mark_to_market(mid)
+        if pnl is not None and pnl <= -self.daily_stop_usdt:
+            self._halted = True
+
+        if self._halted:
+            self._cancel_maker(sim)
+            self._send_net_flatten_slice(ts, sim)
+            self._trend_position = 0.0
+            self._entry_ts = None
+            self._entry_price = None
+            self._best_price = None
+            return
+
+        if ts < self._block_maker_until:
+            self._cancel_maker(sim)
+            return
+
+        if self._trend_position != 0:
+            self._cancel_maker(sim)
+            should_exit, cooldown = self._exit_reason(ts, score, mid)
+            if should_exit:
+                self._send_exit_slice(ts, sim, mid, cooldown=cooldown)
+            return
+
+        if abs(score) >= self.entry_score and ts >= self._cooldown_until:
+            if self._try_enter(ts, sim, score, mid):
+                return
+            self._cancel_maker(sim)
+            self._block_maker_until = max(
+                self._block_maker_until,
+                ts + max(sim.latency_ms, self.entry_interval_ms),
+            )
+            return
+
+        guard_side = self._maker_guard_side(score)
+        if guard_side is not None:
+            if self._guarded_maker_side != guard_side:
+                self._force_maker_refresh()
+            self._guarded_maker_side = guard_side
+            self._maker.on_event(ts, sim)
+            self._cancel_maker_side(sim, guard_side)
+            direction = 1 if score > 0 else -1
+            if direction * sim.inventory >= self.maker_guard_favorable_cap:
+                self._cancel_maker_side(sim, self._favorable_maker_side(score))
+            return
+
+        if self._guarded_maker_side is not None:
+            self._guarded_maker_side = None
+            self._force_maker_refresh()
+
+        self._maker.on_event(ts, sim)
